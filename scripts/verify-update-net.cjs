@@ -16,6 +16,8 @@ const path = require('path');
 const {
     downloadResumable,
     getText,
+    isPrivateIp,
+    isPrivateOrLocalHost,
     parseContentRange,
     probeSource,
     rankProbes,
@@ -106,6 +108,9 @@ function handler(req, res) {
         case '/to-file':
             res.writeHead(302, { Location: 'file:///etc/hosts' });
             return res.end();
+        case '/to-evil-host':
+            res.writeHead(302, { Location: 'https://evil.example/payload.exe' });
+            return res.end();
         case '/html':
             res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
             return res.end('<!DOCTYPE html><title>GitHub Proxy</title>');
@@ -173,18 +178,23 @@ function makeProxy(requireAuth) {
     check('unknown total', parseContentRange('bytes 5-9/*').total === null);
     check('garbage → null', parseContentRange('nope') === null);
 
+    // Local servers bind 127.0.0.1 / HTTP, so sections [2]-[5] opt in explicitly.
+    // Section [6] exercises the production defaults (no escape hatches).
+    const testHttp = { allowInsecureHttpForTest: true, allowLoopbackForTest: true };
+    const testHttps = { allowLoopbackForTest: true };
+
     console.log('\n[2] Probing sources');
     const expect = { size: PAYLOAD.length, magic: Buffer.from('MZ') };
-    const good = await probeSource(`${base}/file`, expect);
+    const good = await probeSource(`${base}/file`, expect, testHttp);
     check('真实文件 → 可用且支持续传', good && good.resumable === true, JSON.stringify(good));
-    check('跟随重定向', (await probeSource(`${base}/redirect`, expect))?.resumable === true);
-    check('返回 HTML 页的镜像 → 剔除', (await probeSource(`${base}/html`, expect)) === null);
-    const noRange = await probeSource(`${base}/norange`, expect);
+    check('跟随重定向', (await probeSource(`${base}/redirect`, expect, testHttp))?.resumable === true);
+    check('返回 HTML 页的镜像 → 剔除', (await probeSource(`${base}/html`, expect, testHttp)) === null);
+    const noRange = await probeSource(`${base}/norange`, expect, testHttp);
     check('不支持 Range → 可用但标记不可续传', noRange && noRange.resumable === false, JSON.stringify(noRange));
-    check('文件头不是 MZ → 剔除', (await probeSource(`${base}/file`, { ...expect, magic: Buffer.from('PK') })) === null);
-    check('大小不符 → 剔除', (await probeSource(`${base}/file`, { ...expect, size: 123 })) === null);
-    check('404 → 剔除', (await probeSource(`${base}/missing`, expect)) === null);
-    check('连不上 → 剔除', (await probeSource('http://127.0.0.1:1/file', expect)) === null);
+    check('文件头不是 MZ → 剔除', (await probeSource(`${base}/file`, { ...expect, magic: Buffer.from('PK') }, testHttp)) === null);
+    check('大小不符 → 剔除', (await probeSource(`${base}/file`, { ...expect, size: 123 }, testHttp)) === null);
+    check('404 → 剔除', (await probeSource(`${base}/missing`, expect, testHttp)) === null);
+    check('连不上 → 剔除', (await probeSource('http://127.0.0.1:1/file', expect, testHttp)) === null);
     const order = rankProbes([
         { url: 'slow-resumable', timeMs: 900, resumable: true },
         null,
@@ -194,7 +204,7 @@ function makeProxy(requireAuth) {
     check('可续传优先，其次按速度', order.join(',') === 'fast-resumable,slow-resumable,fast-plain', order.join(','));
 
     console.log('\n[3] Resumable download');
-    const opts = { expectedSize: PAYLOAD.length, idleTimeoutMs: 2000 };
+    const opts = { expectedSize: PAYLOAD.length, idleTimeoutMs: 2000, ...testHttp };
 
     served['/flaky'] = 0;
     await downloadResumable([`${base}/flaky`], dl('flaky.part'), opts);
@@ -257,7 +267,7 @@ function makeProxy(requireAuth) {
 
     const proxy = makeProxy(false);
     const proxyUrl = `http://127.0.0.1:${await listen(proxy.server)}`;
-    const viaProxy = await getText(`${tlsBase}/api`, { proxy: proxyUrl });
+    const viaProxy = await getText(`${tlsBase}/api`, { ...testHttps, proxy: proxyUrl });
     check('经代理 CONNECT 访问 HTTPS', viaProxy.statusCode === 200 && viaProxy.body.includes('v9.9.9'), viaProxy.body);
     check('请求确实走了代理', proxy.stats.tunnels === 1, `tunnels=${proxy.stats.tunnels}`);
     await downloadResumable([`${tlsBase}/flaky`], dl('proxied.part'), { ...opts, proxy: proxyUrl });
@@ -265,22 +275,51 @@ function makeProxy(requireAuth) {
 
     const authProxy = makeProxy(true);
     const authPort = await listen(authProxy.server);
-    const denied = await rejects(getText(`${tlsBase}/api`, { proxy: `http://127.0.0.1:${authPort}` }));
+    const denied = await rejects(getText(`${tlsBase}/api`, { ...testHttps, proxy: `http://127.0.0.1:${authPort}` }));
     check('代理要求认证时报出原因', denied && /407/.test(denied.message), denied && denied.message);
-    const allowed = await getText(`${tlsBase}/api`, { proxy: `http://user:p%40ss@127.0.0.1:${authPort}` });
+    const allowed = await getText(`${tlsBase}/api`, { ...testHttps, proxy: `****************************************` });
     check('代理地址里的账号密码被使用', allowed.statusCode === 200);
 
-    const viaHttpProxy = await rejects(getText(`${tlsBase}/api`, { proxy: 'http://127.0.0.1:1' }));
+    const viaHttpProxy = await rejects(getText(`${tlsBase}/api`, { ...testHttps, proxy: 'http://127.0.0.1:1' }));
     check('代理连不上 → 报错而不是挂住', viaHttpProxy !== null);
 
     console.log('\n[5] Redirects from a source are untrusted');
-    const toPlain = await rejects(getText(`${tlsBase}/to-plain`));
+    const toPlain = await rejects(getText(`${tlsBase}/to-plain`, testHttps));
     check('HTTPS → HTTP 的重定向被拒绝', toPlain !== null && /HTTPS/.test(toPlain.message), toPlain ? toPlain.message : '请求被跟随了');
-    check('这样的源在探测时被剔除', (await probeSource(`${tlsBase}/to-plain`, expect)) === null);
-    const toFile = await rejects(getText(`${tlsBase}/to-file`));
+    check('这样的源在探测时被剔除', (await probeSource(`${tlsBase}/to-plain`, expect, testHttps)) === null);
+    const toFile = await rejects(getText(`${tlsBase}/to-file`, testHttps));
     check('重定向到非 http(s) 协议被拒绝', toFile !== null && /协议/.test(toFile.message), toFile ? toFile.message : '请求被跟随了');
-    const sameScheme = await getText(`${tlsBase}/redirect-api`);
-    check('HTTPS → HTTPS 的重定向照常跟随', sameScheme.statusCode === 200 && sameScheme.body.includes('v9.9.9'));
+    const toEvilHost = await rejects(getText(`${tlsBase}/to-evil-host`, {
+        ...testHttps,
+        allowedHosts: (host) => host === '127.0.0.1',
+    }));
+    check('重定向到白名单之外的 HTTPS 主机被拒绝',
+        toEvilHost !== null && /未授权的主机/.test(toEvilHost.message), toEvilHost ? toEvilHost.message : '请求被跟随了');
+    const sameScheme = await getText(`${tlsBase}/redirect-api`, {
+        ...testHttps,
+        allowedHosts: (host) => host === '127.0.0.1',
+    });
+    check('白名单内的 HTTPS → HTTPS 重定向照常跟随', sameScheme.statusCode === 200 && sameScheme.body.includes('v9.9.9'));
+
+    console.log('\n[6] Production defaults: HTTPS-only & private/loopback blocking');
+    const plainDefault = await rejects(getText(`${base}/api`));
+    check('默认拒绝明文 HTTP 请求', plainDefault !== null && /HTTPS/.test(plainDefault.message), plainDefault?.message);
+    const loopbackDefault = await rejects(getText(`${tlsBase}/api`));
+    check('默认拒绝访问 127.0.0.1（即使走 HTTPS）',
+        loopbackDefault !== null && /本地或内网/.test(loopbackDefault.message), loopbackDefault?.message);
+    const metaDefault = await rejects(getText('https://169.254.169.254/latest/meta-data/'));
+    check('默认拒绝云元数据地址 169.254.169.254',
+        metaDefault !== null && /本地或内网/.test(metaDefault.message), metaDefault?.message);
+    check('isPrivateIp 覆盖 IPv4 / IPv6 私网与回环',
+        isPrivateIp('127.0.0.1') && isPrivateIp('10.0.0.1') && isPrivateIp('172.16.5.1')
+        && isPrivateIp('192.168.1.1') && isPrivateIp('169.254.169.254')
+        && isPrivateIp('::1') && isPrivateIp('fc00::1') && isPrivateIp('fe80::1')
+        && isPrivateIp('::ffff:127.0.0.1') && isPrivateIp('::ffff:7f00:1')
+        && !isPrivateIp('140.82.121.4') && !isPrivateIp('2606:4700:4700::1111'));
+    check('isPrivateOrLocalHost 拦截 localhost 与 .local/.internal',
+        isPrivateOrLocalHost('localhost') && isPrivateOrLocalHost('sub.localhost')
+        && isPrivateOrLocalHost('printer.local') && isPrivateOrLocalHost('svc.internal')
+        && !isPrivateOrLocalHost('github.com') && !isPrivateOrLocalHost('gh-proxy.org'));
 
     for (const s of [origin, tlsOrigin, proxy.server, authProxy.server]) s.close();
     fs.rmSync(TMP, { recursive: true, force: true });

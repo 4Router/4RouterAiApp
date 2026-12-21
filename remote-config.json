@@ -1,9 +1,14 @@
 {
+    "revision": 1,
     "models": {
         "anthropic": "opus[1m]",
         "openai": "gpt-6.3-astra"
     },
     "codexReasoningEffort": "xhigh",
     "codexVerbosity": "high",
-    "ccEffortLevel": "MAX"
+    "ccEffortLevel": "MAX",
+    "_sig": {
+        "keyId": "v1",
+        "signature": "cIzA/0jHQTD56UVK6ZsD+hEXqJcKvE+LyvwZmq1FTbOu0c4ktjMMEgxP/v7+pBz2WmyD49gxHdwB8j9wUtn8AQ=="
+    }
 }

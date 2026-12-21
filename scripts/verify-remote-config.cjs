@@ -24,6 +24,7 @@ if (process.platform === 'win32') {
 const {
     normalizeEffortLevel, diffRemoteConfig, pendingChanges, resolveChanges,
 } = require('../dist/main/remote-config');
+const { TRUSTED_SIGNING_KEYS, verifyRemoteConfig } = require('../dist/main/update-signing');
 const { ToolManager, getAppDataRoot } = require('../dist/main/tool-manager');
 
 let passed = 0;
@@ -99,6 +100,8 @@ const recommended = Object.keys(shipped.models || {}).length
 const offered = diffRemoteConfig(shipped, blank);
 check('every value in the shipped remote-config.json is offered', offered.length === recommended,
     `${offered.length} of ${recommended}: ${keys(offered)}`);
+check('shipped remote-config.json carries a valid Ed25519 signature',
+    verifyRemoteConfig(shipped, TRUSTED_SIGNING_KEYS, 1) !== null, JSON.stringify(shipped._sig));
 
 console.log('\n[3] Take the models, turn down max');
 const first = resolveChanges(defaults, all, ['models.anthropic', 'models.openai'], {});

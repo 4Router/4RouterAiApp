@@ -1,3 +1,4 @@
+import * as dns from 'dns';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as https from 'https';
@@ -6,11 +7,17 @@ import * as tls from 'tls';
 
 /**
  * Networking for the self-updater, written for the connections its users
- * actually have: GitHub reachable only through third-party proxies or a local
- * HTTP proxy (Clash and friends), links that stall or drop mid-transfer, and
- * mirrors that answer 200 with an HTML page instead of the file.
+ * actually have: links that stall or drop mid-transfer, mirrors that answer
+ * 200 with an HTML page instead of the file, and local HTTP proxies (Clash
+ * and friends).
  *
- * Kept free of electron imports so it can be tested under plain node.
+ * Security defaults:
+ * - HTTPS only (plain HTTP rejected unless opted into for local tests).
+ * - Loopback, private, link-local and cloud-metadata addresses are rejected
+ *   both as URL hosts and after DNS resolution (blocks DNS rebinding).
+ * - Redirect targets are checked against a caller-supplied host allowlist.
+ *
+ * Kept free of Electron imports so it can be tested under plain node.
  */
 
 export interface NetOptions {
@@ -19,10 +26,117 @@ export interface NetOptions {
     /** Give up when nothing arrives for this long — while connecting, waiting for headers, or mid-body. */
     idleTimeoutMs?: number;
     headers?: Record<string, string>;
+    /**
+     * Redirect-target host policy: returns true iff a redirect hop to
+     * `hostname` is permitted for a transfer that started at `initialUrl`.
+     */
+    allowedHosts?: (hostname: string, initialUrl: string) => boolean;
+    /** Test-only escape hatch for local HTTP servers; never set in production. */
+    allowInsecureHttpForTest?: boolean;
+    /** Test-only escape hatch for 127.0.0.1 test servers; never set in production. */
+    allowLoopbackForTest?: boolean;
 }
 
 const DEFAULT_IDLE_TIMEOUT_MS = 30000;
 const MAX_REDIRECTS = 5;
+
+function parseIpv4(ip: string): [number, number, number, number] | null {
+    const parts = ip.split('.');
+    if (parts.length !== 4) return null;
+    const nums: number[] = [];
+    for (const part of parts) {
+        if (!/^\d{1,3}$/.test(part)) return null;
+        const n = Number(part);
+        if (n < 0 || n > 255) return null;
+        nums.push(n);
+    }
+    return nums as [number, number, number, number];
+}
+
+function isPrivateIpv4(octets: [number, number, number, number]): boolean {
+    const [a, b, c] = octets;
+    if (a === 0) return true; // 0.0.0.0/8 unspecified
+    if (a === 10) return true; // 10.0.0.0/8 RFC 1918
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+    if (a === 127) return true; // 127.0.0.0/8 loopback
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC 1918
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // 192.0.0.0/24, TEST-NET-1
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC 1918
+    if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+    if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+    if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+    if (a >= 224) return true; // multicast & reserved
+    return false;
+}
+
+function expandIpv6(raw: string): number[] | null {
+    const ip = raw.toLowerCase().replace(/%.*$/, '');
+    // Handle trailing embedded IPv4, e.g. ::ffff:127.0.0.1
+    let work = ip;
+    const lastColon = ip.lastIndexOf(':');
+    if (lastColon >= 0 && ip.slice(lastColon + 1).includes('.')) {
+        const v4 = parseIpv4(ip.slice(lastColon + 1));
+        if (!v4) return null;
+        const hi = ((v4[0] << 8) | v4[1]).toString(16);
+        const lo = ((v4[2] << 8) | v4[3]).toString(16);
+        work = `${ip.slice(0, lastColon + 1)}${hi}:${lo}`;
+    }
+
+    const halves = work.split('::');
+    if (halves.length > 2) return null;
+    const left = halves[0] ? halves[0].split(':') : [];
+    const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+    const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+    if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+
+    const groups = [...left, ...Array(missing).fill('0'), ...right];
+    if (groups.length !== 8) return null;
+    const out: number[] = [];
+    for (const g of groups) {
+        if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+        out.push(parseInt(g, 16));
+    }
+    return out;
+}
+
+/** True for loopback, private, link-local, unspecified, or multicast IPs. */
+export function isPrivateIp(ip: string): boolean {
+    const clean = ip.replace(/^\[|\]$/g, '');
+    const kind = net.isIP(clean);
+    if (kind === 4) {
+        const octets = parseIpv4(clean);
+        return octets ? isPrivateIpv4(octets) : true;
+    }
+    if (kind === 6) {
+        const g = expandIpv6(clean);
+        if (!g) return true;
+        // :: (unspecified) and ::1 (loopback)
+        if (g.slice(0, 7).every(x => x === 0) && (g[7] === 0 || g[7] === 1)) return true;
+        // ::ffff:0:0/96 IPv4-mapped IPv6
+        if (g.slice(0, 5).every(x => x === 0) && g[5] === 0xffff) {
+            return isPrivateIpv4([(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff]);
+        }
+        // fc00::/7 unique local, fe80::/9 link-local + deprecated site-local, ff00::/8 multicast
+        if ((g[0] & 0xfe00) === 0xfc00) return true;
+        if ((g[0] & 0xff80) === 0xfe80) return true;
+        if ((g[0] & 0xff00) === 0xff00) return true;
+        return false;
+    }
+    return false;
+}
+
+/** True for loopback/local hostnames or non-public IP literals. */
+export function isPrivateOrLocalHost(hostname: string): boolean {
+    const clean = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!clean) return true;
+    if (net.isIP(clean)) return isPrivateIp(clean);
+    if (clean === 'localhost' || clean.endsWith('.localhost') || clean.endsWith('.local')
+        || clean.endsWith('.internal') || clean.endsWith('.home.arpa')) {
+        return true;
+    }
+    return false;
+}
 
 function parseProxy(proxy?: string): URL | null {
     if (!proxy) return null;
@@ -38,6 +152,51 @@ function proxyAuthHeader(proxy: URL): Record<string, string> {
     if (!proxy.username) return {};
     const credentials = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
     return { 'Proxy-Authorization': `Basic ${Buffer.from(credentials).toString('base64')}` };
+}
+
+/** DNS lookup wrapper that rejects private/loopback answers (anti-rebinding). */
+function safeDnsLookup(
+    hostname: string,
+    options: dns.LookupAllOptions | dns.LookupOneOptions,
+    callback: (...args: any[]) => void,
+): void {
+    dns.lookup(hostname, options as any, (err: NodeJS.ErrnoException | null, address: any, family?: number) => {
+        if (err) {
+            callback(err);
+            return;
+        }
+        if (Array.isArray(address)) {
+            if (address.some(entry => isPrivateIp(entry.address))) {
+                callback(new Error(`拒绝解析到本地或内网地址（${hostname}）`));
+                return;
+            }
+            callback(null, address);
+            return;
+        }
+        if (typeof address === 'string' && isPrivateIp(address)) {
+            callback(new Error(`拒绝解析到本地或内网地址（${hostname}）`));
+            return;
+        }
+        callback(null, address, family);
+    });
+}
+
+function validateUrl(url: URL, opts: NetOptions, initialUrl: string, from?: URL): void {
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+        throw new Error(`重定向到了不支持的协议（${url.protocol}）`);
+    }
+    if (from && from.protocol === 'https:' && url.protocol !== 'https:') {
+        throw new Error('拒绝从 HTTPS 重定向到 HTTP');
+    }
+    if (url.protocol !== 'https:' && !opts.allowInsecureHttpForTest) {
+        throw new Error('拒绝非 HTTPS 请求');
+    }
+    if (!opts.allowLoopbackForTest && isPrivateOrLocalHost(url.hostname)) {
+        throw new Error(`拒绝访问本地或内网地址（${url.hostname}）`);
+    }
+    if (from && opts.allowedHosts && !opts.allowedHosts(url.hostname.toLowerCase(), initialUrl)) {
+        throw new Error(`拒绝重定向到未授权的主机（${url.hostname}）`);
+    }
 }
 
 /** Open a raw TCP tunnel to host:port through an HTTP proxy. */
@@ -73,18 +232,19 @@ async function requestOnce(url: URL, method: string, opts: NetOptions): Promise<
     const port = Number(url.port) || (isHttps ? 443 : 80);
     const proxy = parseProxy(opts.proxy);
     const headers: Record<string, string> = { ...opts.headers };
+    const hostname = url.hostname.replace(/^\[|\]$/g, '');
 
     let options: https.RequestOptions;
     let lib: typeof http | typeof https = isHttps ? https : http;
     let tunnel: net.Socket | null = null;
     if (proxy && isHttps) {
-        const socket = tunnel = await connectTunnel(proxy, url.hostname, port, idle);
+        const socket = tunnel = await connectTunnel(proxy, hostname, port, idle);
         options = {
-            host: url.hostname,
+            host: hostname,
             port,
             path: url.pathname + url.search,
             // SNI must be a hostname; an IP literal is rejected outright.
-            createConnection: () => tls.connect({ socket, servername: net.isIP(url.hostname) ? undefined : url.hostname }),
+            createConnection: () => tls.connect({ socket, servername: net.isIP(hostname) ? undefined : hostname }),
         };
     } else if (proxy) {
         // Plain-HTTP target: the proxy takes the absolute URL as the path.
@@ -96,7 +256,12 @@ async function requestOnce(url: URL, method: string, opts: NetOptions): Promise<
         };
         Object.assign(headers, { Host: url.host }, proxyAuthHeader(proxy));
     } else {
-        options = { host: url.hostname, port, path: url.pathname + url.search };
+        options = {
+            host: hostname,
+            port,
+            path: url.pathname + url.search,
+            ...(opts.allowLoopbackForTest ? {} : { lookup: safeDnsLookup as any }),
+        };
     }
 
     return new Promise((resolve, reject) => {
@@ -110,35 +275,23 @@ async function requestOnce(url: URL, method: string, opts: NetOptions): Promise<
     });
 }
 
-/**
- * Where a redirect may lead. Sources are third-party mirrors, so a redirect
- * is untrusted input: it has to stay on http(s), and an HTTPS request is
- * never sent on over plain HTTP — that would let a mirror point the app at
- * services on this machine or the local network.
- */
-function redirectTarget(location: string, from: URL): URL {
-    const next = new URL(location, from);
-    if (next.protocol !== 'https:' && next.protocol !== 'http:') {
-        throw new Error(`重定向到了不支持的协议（${next.protocol}）`);
-    }
-    if (from.protocol === 'https:' && next.protocol !== 'https:') {
-        throw new Error('拒绝从 HTTPS 重定向到 HTTP');
-    }
-    return next;
-}
-
-/** Request a URL, following redirects. The response body is left unread. */
+/** Request a URL, following validated redirects. The response body is left unread. */
 export async function openUrl(
     url: string,
     opts: NetOptions & { method?: string } = {},
 ): Promise<{ res: http.IncomingMessage; url: string }> {
     let current = new URL(url);
+    const initialUrl = current.href;
+    validateUrl(current, opts, initialUrl);
+
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
         const res = await requestOnce(current, opts.method || 'GET', opts);
         const code = res.statusCode || 0;
         if (code >= 300 && code < 400 && res.headers.location) {
             res.resume();
-            current = redirectTarget(res.headers.location, current);
+            const next = new URL(res.headers.location, current);
+            validateUrl(next, opts, initialUrl, current);
+            current = next;
             continue;
         }
         return { res, url: current.href };
@@ -146,7 +299,7 @@ export async function openUrl(
     throw new Error('重定向次数过多');
 }
 
-/** GET a small text resource (API JSON, config files). */
+/** GET a small text resource (signed manifest, remote-config.json). */
 export async function getText(
     url: string,
     opts: NetOptions & { maxBytes?: number } = {},
@@ -187,8 +340,6 @@ export interface ProbeResult {
     resumable: boolean;
 }
 
-// Small on purpose: every mirror is probed at once, and on a slow link a
-// bigger probe would mostly measure the probes competing with each other.
 const PROBE_BYTES = 16 * 1024;
 
 /**
@@ -238,7 +389,6 @@ export async function probeSource(
             res.on('data', (chunk: Buffer) => {
                 chunks.push(chunk);
                 size += chunk.length;
-                // A source ignoring Range streams the whole file; stop early.
                 if (size >= PROBE_BYTES) {
                     res.destroy();
                     resolve(Buffer.concat(chunks));
@@ -282,11 +432,6 @@ function fileSize(filePath: string): number {
     }
 }
 
-/**
- * Fetch one source into `destPath`, appending from `offset` when the server
- * honours Range. Resolves with the bytes written; rejects with `received`
- * attached so the caller can tell a drop after progress from a dead source.
- */
 async function fetchInto(source: string, destPath: string, offset: number, opts: DownloadOptions): Promise<number> {
     const headers = { ...opts.headers };
     if (offset > 0) headers['Range'] = `bytes=${offset}-`;
@@ -310,7 +455,6 @@ async function fetchInto(source: string, destPath: string, offset: number, opts:
             res.destroy();
             throw new Error('下载源返回的不是安装包');
         }
-        // Range ignored (or no partial yet): start over.
         flags = 'w';
         base = 0;
     } else {
@@ -327,7 +471,6 @@ async function fetchInto(source: string, destPath: string, offset: number, opts:
             failure = err;
             res.unpipe(file);
             res.destroy();
-            // Flush what already arrived so the next attempt resumes after it.
             if (keepWritten) file.end();
             else file.destroy();
         };
@@ -345,8 +488,6 @@ async function fetchInto(source: string, destPath: string, offset: number, opts:
         file.on('error', err => fail(err, false));
         res.pipe(file);
 
-        // Settle only once the handle is released, so the next attempt (or the
-        // hash check) sees everything that was written.
         file.once('close', () => {
             if (!failure && total > 0 && base + received < total) {
                 failure = new Error('连接中断');
@@ -361,16 +502,8 @@ async function fetchInto(source: string, destPath: string, offset: number, opts:
     });
 }
 
-/** An attempt must move at least this much to earn a retry on the same source. */
 const MIN_PROGRESS_BYTES = 64 * 1024;
 
-/**
- * Download a file that may be served by any of `sources` (identical bytes
- * expected; verify the result yourself). Interrupted transfers continue from
- * where they stopped: first on the same source while it keeps making
- * progress, then on the next source. A partial `destPath` left by an earlier
- * run is resumed too.
- */
 export async function downloadResumable(sources: string[], destPath: string, opts: DownloadOptions): Promise<void> {
     const maxAttempts = opts.maxAttemptsPerSource ?? 20;
     const total = opts.expectedSize;
@@ -391,8 +524,6 @@ export async function downloadResumable(sources: string[], destPath: string, opt
             } catch (err: any) {
                 lastError = err;
                 opts.onRetry?.(fileSize(destPath), err);
-                // Little or nothing this time: the source is dead, refusing,
-                // or trickling — move on rather than burn idle timeouts on it.
                 if (!(err?.received >= MIN_PROGRESS_BYTES)) break;
             }
         }

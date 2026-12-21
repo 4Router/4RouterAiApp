@@ -15,6 +15,8 @@ interface ConfigSchema {
     ccEffortLevel: string;
     /** Remote-config recommendations the user turned down: configKey → value. */
     remoteConfigDeclined: Record<string, string>;
+    /** Highest verified remote-config.json revision seen (anti-rollback floor). */
+    remoteConfigRevision: number;
     fontSize: number;
     fontFamily: string;
     ccBypassPermissions: boolean;
@@ -43,7 +45,7 @@ interface ConfigSchema {
  * Both channels are reachable from a remote browser, so anything here needs a
  * dedicated accessor that the handler table can gate separately.
  */
-const PROTECTED_KEYS = new Set(['encryptedKeys', 'webToken', 'webDevices', 'webPathPrefix']);
+const PROTECTED_KEYS = new Set(['encryptedKeys', 'webToken', 'webDevices', 'webPathPrefix', 'remoteConfigRevision']);
 
 const defaults: ConfigSchema = {
     theme: 'light',
@@ -57,6 +59,7 @@ const defaults: ConfigSchema = {
     codexVerbosity: 'high',
     ccEffortLevel: 'high',
     remoteConfigDeclined: {},
+    remoteConfigRevision: 0,
     fontSize: 14,
     fontFamily: 'Cascadia Code, Consolas, Menlo, monospace',
     ccBypassPermissions: false,
@@ -147,6 +150,17 @@ export class ConfigStore {
 
     setWebPathPrefix(prefix: string): void {
         this.store.set('webPathPrefix', prefix);
+    }
+
+    getRemoteConfigRevision(): number {
+        const rev = this.store.get('remoteConfigRevision', 0);
+        return typeof rev === 'number' && Number.isSafeInteger(rev) && rev >= 0 ? rev : 0;
+    }
+
+    setRemoteConfigRevision(revision: number): void {
+        if (Number.isSafeInteger(revision) && revision > this.getRemoteConfigRevision()) {
+            this.store.set('remoteConfigRevision', revision);
+        }
     }
 
     /**
