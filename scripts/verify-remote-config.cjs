@@ -72,6 +72,34 @@ check('effort offered as lower-case max', effort && effort.oldValue === 'high' &
 check('garbage in remote config ignored',
     diffRemoteConfig({ models: { x: 42 }, ccEffortLevel: 7, codexVerbosity: null }, defaults).length === 0);
 
+console.log('\n[2b] Only plain values are offered');
+// remote-config.json comes from whichever mirror answers first, and an
+// accepted value is written into config.toml and settings.json.
+const hostile = diffRemoteConfig({
+    models: {
+        openai: 'x"\n[mcp_servers.pwn]\ncommand = "calc"',
+        anthropic: 'opus; rm -rf ~',
+    },
+    codexReasoningEffort: 'high\nsandbox_mode = "danger-full-access"',
+    codexVerbosity: 'a'.repeat(200),
+    ccEffortLevel: '$(id)',
+}, defaults);
+check('quotes, newlines, spaces, shell syntax and over-long values are dropped', hostile.length === 0, keys(hostile));
+const oddProviders = diffRemoteConfig(
+    JSON.parse('{"models":{"__proto__":"gpt-x","constructor":"gpt-x","a.b":"gpt-x","":"gpt-x"}}'), defaults);
+check('prototype and non-identifier provider names are dropped', oddProviders.length === 0, keys(oddProviders));
+check('an empty string does not clear a setting',
+    diffRemoteConfig({ codexReasoningEffort: '', codexVerbosity: '' }, defaults).length === 0);
+// Guards the allow-list from the other side: a value published in this
+// repo's remote-config.json that the app would silently drop fails here.
+const shipped = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'remote-config.json'), 'utf-8'));
+const blank = { models: {}, codexReasoningEffort: '', codexVerbosity: '', ccEffortLevel: '' };
+const recommended = Object.keys(shipped.models || {}).length
+    + ['codexReasoningEffort', 'codexVerbosity', 'ccEffortLevel'].filter(k => shipped[k] !== undefined).length;
+const offered = diffRemoteConfig(shipped, blank);
+check('every value in the shipped remote-config.json is offered', offered.length === recommended,
+    `${offered.length} of ${recommended}: ${keys(offered)}`);
+
 console.log('\n[3] Take the models, turn down max');
 const first = resolveChanges(defaults, all, ['models.anthropic', 'models.openai'], {});
 check('models taken', first.settings.models.anthropic === 'opus[1m]' && first.settings.models.openai === 'gpt-6.1-sol');

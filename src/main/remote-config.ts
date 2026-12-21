@@ -39,10 +39,29 @@ export function normalizeEffortLevel(value: unknown): string | null {
     return EFFORT_LEVELS.has(level) ? level : value.trim();
 }
 
+/**
+ * remote-config.json is taken from whichever third-party mirror answers
+ * first, and an accepted value is written into the tools' config files. So
+ * only short, plain tokens are ever offered: letters, digits and the
+ * punctuation model names use ("opus[1m]", "gpt-5.3-codex",
+ * "vendor/model:tag"). Quotes, whitespace, control characters and anything
+ * else are dropped.
+ */
+const PLAIN_VALUE = /^[A-Za-z0-9][A-Za-z0-9._:\/@+[\]-]{0,127}$/;
+
+/** Provider names become config-store keys: plain identifiers only. */
+const PROVIDER_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
+
 /** Every recommendation that differs from the user's current settings. */
 export function diffRemoteConfig(remote: any, local: RecommendableSettings): ConfigChange[] {
     const changes: ConfigChange[] = [];
-    const push = (key: string, configKey: string, oldValue: string, newValue: string) => {
+    const push = (key: string, configKey: string, oldValue: string, newValue: unknown) => {
+        if (typeof newValue !== 'string' || !PLAIN_VALUE.test(newValue)) {
+            if (newValue !== undefined) {
+                console.warn(`[RemoteConfig] Ignoring ${configKey}: not a plain value`);
+            }
+            return;
+        }
         if (oldValue !== newValue) {
             changes.push({ key, configKey, oldValue: oldValue || '(未设置)', newValue });
         }
@@ -51,17 +70,16 @@ export function diffRemoteConfig(remote: any, local: RecommendableSettings): Con
 
     if (remote.models && typeof remote.models === 'object') {
         for (const [provider, model] of Object.entries(remote.models)) {
-            if (typeof model === 'string' && model) {
-                push(`模型 (${provider})`, `models.${provider}`, local.models[provider] || '', model);
-            }
+            // Names found on Object.prototype ("constructor" …) are not
+            // providers: reading or writing them on the models object would
+            // touch inherited members.
+            if (!PROVIDER_NAME.test(provider) || provider in Object.prototype) continue;
+            const current = local.models[provider];
+            push(`模型 (${provider})`, `models.${provider}`, typeof current === 'string' ? current : '', model);
         }
     }
-    if (typeof remote.codexReasoningEffort === 'string') {
-        push('Codex Reasoning Effort', 'codexReasoningEffort', local.codexReasoningEffort, remote.codexReasoningEffort);
-    }
-    if (typeof remote.codexVerbosity === 'string') {
-        push('Codex Verbosity', 'codexVerbosity', local.codexVerbosity, remote.codexVerbosity);
-    }
+    push('Codex Reasoning Effort', 'codexReasoningEffort', local.codexReasoningEffort, remote.codexReasoningEffort);
+    push('Codex Verbosity', 'codexVerbosity', local.codexVerbosity, remote.codexVerbosity);
     const effort = normalizeEffortLevel(remote.ccEffortLevel);
     if (effort) {
         const current = normalizeEffortLevel(local.ccEffortLevel) ?? local.ccEffortLevel;
