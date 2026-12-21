@@ -410,12 +410,13 @@
         },
         app: {
             getVersion: function () { return invoke('app:get-version'); },
+            getPlatformInfo: function () { return invoke('app:get-platform-info'); },
             isEncryptionAvailable: function () { return invoke('app:is-encryption-available'); },
             checkAppUpdate: function () { return invoke('app:check-app-update'); },
             downloadUpdate: function (url) { return invoke('app:download-update', url); },
             onUpdateProgress: function (cb) { return on('app-update:progress', cb); },
             checkRemoteConfig: function () { return invoke('app:check-remote-config'); },
-            applyRemoteConfig: function (config) { return invoke('app:apply-remote-config', config); },
+            applyRemoteConfig: function (config, accepted) { return invoke('app:apply-remote-config', config, accepted); },
             resetAll: function () { return invoke('app:reset-all'); },
         },
         auth: {

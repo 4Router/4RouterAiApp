@@ -13,6 +13,8 @@ interface ConfigSchema {
     codexReasoningEffort: string;
     codexVerbosity: string;
     ccEffortLevel: string;
+    /** Remote-config recommendations the user turned down: configKey → value. */
+    remoteConfigDeclined: Record<string, string>;
     fontSize: number;
     fontFamily: string;
     ccBypassPermissions: boolean;
@@ -54,8 +56,9 @@ const defaults: ConfigSchema = {
     codexReasoningEffort: 'xhigh',
     codexVerbosity: 'high',
     ccEffortLevel: 'high',
+    remoteConfigDeclined: {},
     fontSize: 14,
-    fontFamily: 'Cascadia Code, Consolas, monospace',
+    fontFamily: 'Cascadia Code, Consolas, Menlo, monospace',
     ccBypassPermissions: false,
     codexBypassPermissions: false,
     firstLaunch: true,
@@ -181,6 +184,17 @@ export class ConfigStore {
         } catch {
             return null;
         }
+    }
+
+    /**
+     * Forget a provider's API key. Storing '' instead does not work: both the
+     * encrypted and the `plain:` form of an empty string are non-empty, so
+     * hasApiKey() would keep reporting the key as present.
+     */
+    removeApiKey(provider: string): void {
+        const encryptedKeys = this.store.get('encryptedKeys', {});
+        delete encryptedKeys[provider];
+        this.store.set('encryptedKeys', encryptedKeys);
     }
 
     hasApiKey(provider: string): boolean {

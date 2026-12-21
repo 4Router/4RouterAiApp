@@ -4,7 +4,8 @@ import * as path from 'path';
 import * as os from 'os';
 import { ConfigStore } from './config-store';
 import { isNewerVersion } from './version-compare';
-import { agreeOnRelease, pickInstallerAsset, verifyDownloadedAsset, ReleaseAsset } from './update-integrity';
+import { diffRemoteConfig, pendingChanges, resolveChanges, type ConfigChange, type RecommendableSettings } from './remote-config';
+import { agreeOnRelease, pickInstallerAsset, verifyDownloadedAsset, InstallTarget, ReleaseAsset } from './update-integrity';
 import { downloadResumable, getText, NetOptions, probeSource, rankProbes } from './update-net';
 
 const GITHUB_API_URL = 'https://api.github.com/repos/4Router/4RouterAiApp/releases/latest';
@@ -97,6 +98,17 @@ export class AppUpdater {
     }
 
     /**
+     * What this machine installs. An Intel build running under Rosetta on
+     * Apple silicon is steered to the native arm64 image.
+     */
+    private installTarget(): InstallTarget {
+        return {
+            platform: process.platform,
+            arch: app.runningUnderARM64Translation ? 'arm64' : process.arch,
+        };
+    }
+
+    /**
      * Check the latest GitHub release for updates.
      */
     async checkForUpdate(): Promise<UpdateCheckResult> {
@@ -110,9 +122,9 @@ export class AppUpdater {
             const latestVersion = (release.tag_name || '').replace(/^v/, '');
             const releaseNotes = release.body || '';
 
-            // Find .exe asset for Windows, remembering its published digest
+            // The installer for this machine, remembering its published digest
             // so the download can be verified no matter which mirror serves it.
-            this.latestAsset = pickInstallerAsset(release.assets);
+            this.latestAsset = pickInstallerAsset(release.assets, this.installTarget());
             const downloadUrl = this.latestAsset?.url || '';
 
             // Only a strictly newer release counts. Comparing for inequality
@@ -156,7 +168,7 @@ export class AppUpdater {
             }
         }));
         const answered = replies.filter(Boolean);
-        const release = agreeOnRelease(answered, MIRROR_QUORUM, RELEASE_URL_PREFIX);
+        const release = agreeOnRelease(answered, MIRROR_QUORUM, RELEASE_URL_PREFIX, this.installTarget());
         console.log(`[AppUpdater] ${answered.length} mirror(s) returned release info; quorum ${release ? 'reached' : 'not reached'}`);
         return release;
     }
@@ -206,7 +218,8 @@ export class AppUpdater {
         }
 
         try {
-            const fileName = path.basename(new URL(asset.url).pathname) || '4RouterAi-Setup.exe';
+            const fileName = decodeURIComponent(path.basename(new URL(asset.url).pathname))
+                || (process.platform === 'darwin' ? '4RouterAi.dmg' : '4RouterAi-Setup.exe');
             const filePath = path.join(os.tmpdir(), fileName);
             const partPath = `${filePath}.part`;
 
@@ -284,6 +297,7 @@ export class AppUpdater {
         }
     }
 
+    /** Opens the verified file: runs the installer on Windows, mounts the disk image on macOS. */
     private launchInstaller(filePath: string): DownloadResult {
         this.sendProgress(100, '下载完成！');
         shell.openPath(filePath);
@@ -331,63 +345,11 @@ export class AppUpdater {
             );
 
             console.log('[AppUpdater] Remote config fetched successfully');
-            const changes: ConfigChange[] = [];
-
-            // Compare models
-            if (remoteConfig.models) {
-                const localModels = (this.configStore.get('models') as Record<string, string>) || {};
-                for (const [provider, remoteModel] of Object.entries(remoteConfig.models)) {
-                    const localModel = localModels[provider] || '';
-                    if (localModel !== remoteModel) {
-                        changes.push({
-                            key: `模型 (${provider})`,
-                            configKey: `models.${provider}`,
-                            oldValue: localModel || '(未设置)',
-                            newValue: remoteModel as string,
-                        });
-                    }
-                }
+            const all = diffRemoteConfig(remoteConfig, this.recommendableSettings());
+            const changes = pendingChanges(all, this.configStore.get('remoteConfigDeclined') || {});
+            if (changes.length < all.length) {
+                console.log(`[AppUpdater] Remote config: ${all.length - changes.length} declined recommendation(s) not shown again`);
             }
-
-            // Compare codexReasoningEffort
-            if (remoteConfig.codexReasoningEffort !== undefined) {
-                const local = (this.configStore.get('codexReasoningEffort') as string) || '';
-                if (local !== remoteConfig.codexReasoningEffort) {
-                    changes.push({
-                        key: 'Codex Reasoning Effort',
-                        configKey: 'codexReasoningEffort',
-                        oldValue: local || '(未设置)',
-                        newValue: remoteConfig.codexReasoningEffort,
-                    });
-                }
-            }
-
-            // Compare codexVerbosity
-            if (remoteConfig.codexVerbosity !== undefined) {
-                const local = (this.configStore.get('codexVerbosity') as string) || '';
-                if (local !== remoteConfig.codexVerbosity) {
-                    changes.push({
-                        key: 'Codex Verbosity',
-                        configKey: 'codexVerbosity',
-                        oldValue: local || '(未设置)',
-                        newValue: remoteConfig.codexVerbosity,
-                    });
-                }
-            }
-
-            // Compare ccEffortLevel
-            if (remoteConfig.ccEffortLevel !== undefined) {
-                const local = (this.configStore.get('ccEffortLevel') as string) || '';
-                if (local !== remoteConfig.ccEffortLevel) {
-                    changes.push({
-                        key: 'Claude Code Effort Level',
-                        configKey: 'ccEffortLevel',
-                        oldValue: local || '(未设置)',
-                        newValue: remoteConfig.ccEffortLevel,
-                    });
-                }
-            }
-
             console.log(`[AppUpdater] Remote config check: ${changes.length} change(s) found`);
             return { hasChanges: changes.length > 0, changes, remoteConfig };
         } catch (err) {
@@ -396,33 +358,32 @@ export class AppUpdater {
         }
     }
 
-    /**
-     * Apply remote config changes to local config store.
-     */
-    applyRemoteConfig(remoteConfig: Record<string, any>): void {
-        if (remoteConfig.models) {
-            const localModels = (this.configStore.get('models') as Record<string, string>) || {};
-            for (const [provider, model] of Object.entries(remoteConfig.models)) {
-                localModels[provider] = model as string;
-            }
-            this.configStore.set('models', localModels);
-        }
-        if (remoteConfig.codexReasoningEffort !== undefined) {
-            this.configStore.set('codexReasoningEffort', remoteConfig.codexReasoningEffort);
-        }
-        if (remoteConfig.codexVerbosity !== undefined) {
-            this.configStore.set('codexVerbosity', remoteConfig.codexVerbosity);
-        }
-        if (remoteConfig.ccEffortLevel !== undefined) {
-            this.configStore.set('ccEffortLevel', remoteConfig.ccEffortLevel);
-        }
-        console.log('[AppUpdater] Remote config applied successfully');
+    private recommendableSettings(): RecommendableSettings {
+        return {
+            models: (this.configStore.get('models') as Record<string, string>) || {},
+            codexReasoningEffort: (this.configStore.get('codexReasoningEffort') as string) || '',
+            codexVerbosity: (this.configStore.get('codexVerbosity') as string) || '',
+            ccEffortLevel: (this.configStore.get('ccEffortLevel') as string) || '',
+        };
     }
-}
 
-export interface ConfigChange {
-    key: string;
-    configKey: string;
-    oldValue: string;
-    newValue: string;
+    /**
+     * Take the recommendations the user ticked (all of them when `accepted`
+     * is omitted) and remember the rest as declined, so the same values
+     * aren't offered again on every launch.
+     */
+    applyRemoteConfig(remoteConfig: Record<string, any>, accepted?: string[]): void {
+        const local = this.recommendableSettings();
+        const changes = diffRemoteConfig(remoteConfig, local);
+        const taken = accepted ?? changes.map(change => change.configKey);
+        const { settings, declined } = resolveChanges(
+            local, changes, taken, this.configStore.get('remoteConfigDeclined') || {});
+        this.configStore.set('models', settings.models);
+        this.configStore.set('codexReasoningEffort', settings.codexReasoningEffort);
+        this.configStore.set('codexVerbosity', settings.codexVerbosity);
+        this.configStore.set('ccEffortLevel', settings.ccEffortLevel);
+        this.configStore.set('remoteConfigDeclined', declined);
+        console.log('[AppUpdater] Remote config resolved:', changes.map(change =>
+            `${change.configKey} ${taken.includes(change.configKey) ? 'taken' : 'declined'}`).join(', ') || 'nothing to do');
+    }
 }

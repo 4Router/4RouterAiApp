@@ -30,14 +30,35 @@ export function parseSha256Digest(digest: unknown): string | null {
     return match ? match[1].toLowerCase() : null;
 }
 
-/** Pick the Windows installer from a GitHub release `assets` array. */
-export function pickInstallerAsset(assets: unknown): ReleaseAsset | null {
+/** The machine an installer is picked for. */
+export interface InstallTarget {
+    /** `process.platform` of the running app. */
+    platform: string;
+    /** CPU to install for: `process.arch`, or arm64 for an Intel build under Rosetta. */
+    arch: string;
+}
+
+/**
+ * Pick the installer `target` should run from a GitHub release `assets` array.
+ *
+ * Windows: the NSIS `.exe` (a `.zip` only as a fallback, never a Mac build).
+ * macOS: the `.dmg` for this CPU, named `…-mac-<arch>.dmg` by electron-builder.
+ * Any other platform has no installer.
+ */
+export function pickInstallerAsset(assets: unknown, target: InstallTarget): ReleaseAsset | null {
     if (!Array.isArray(assets)) return null;
-    const asset = assets.find((a: any) =>
-        a && typeof a.name === 'string'
-        && (a.name.endsWith('.exe') || a.name.endsWith('.zip'))
-        && typeof a.browser_download_url === 'string'
-    );
+    const usable = assets.filter((a: any) =>
+        a && typeof a.name === 'string' && typeof a.browser_download_url === 'string' && a.browser_download_url);
+    const byName = (test: (name: string) => boolean) => usable.find((a: any) => test(a.name.toLowerCase()));
+
+    let asset: any;
+    if (target.platform === 'darwin') {
+        asset = byName(n => n.endsWith(`-mac-${target.arch}.dmg`))
+            || byName(n => n.endsWith('.dmg') && n.includes(target.arch));
+    } else if (target.platform === 'win32') {
+        asset = byName(n => n.endsWith('.exe'))
+            || byName(n => n.endsWith('.zip') && !n.includes('mac'));
+    }
     if (!asset) return null;
     return {
         url: asset.browser_download_url,
@@ -57,10 +78,15 @@ export function pickInstallerAsset(assets: unknown): ReleaseAsset | null {
  * to agree means one compromised operator is not enough. Releases without a
  * digest, or whose installer isn't under `urlPrefix`, never count.
  */
-export function agreeOnRelease(releases: unknown[], minAgree: number, urlPrefix: string): any | null {
+export function agreeOnRelease(
+    releases: unknown[],
+    minAgree: number,
+    urlPrefix: string,
+    target: InstallTarget,
+): any | null {
     const tally = new Map<string, { release: any; count: number }>();
     for (const release of releases as any[]) {
-        const asset = pickInstallerAsset(release?.assets);
+        const asset = pickInstallerAsset(release?.assets, target);
         if (!asset?.sha256 || !asset.url.startsWith(urlPrefix) || typeof release.tag_name !== 'string') continue;
         const key = [release.tag_name, asset.url, asset.size, asset.sha256].join('\n');
         const entry = tally.get(key);

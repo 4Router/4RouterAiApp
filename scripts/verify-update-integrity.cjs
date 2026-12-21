@@ -56,12 +56,31 @@ async function rejects(promise) {
             digest: `sha256:${HEX}`,
         },
     ];
-    const picked = pickInstallerAsset(assets);
+    const WIN = { platform: 'win32', arch: 'x64' };
+    const picked = pickInstallerAsset(assets, WIN);
     check('选中 .exe 资产', picked && picked.name === '4RouterAi.Setup.1.2.4.exe');
     check('带上 size 与 digest', picked && picked.size === 123 && picked.sha256 === HEX);
     check('旧 release 无 digest → sha256 为 null',
-        pickInstallerAsset([{ ...assets[1], digest: undefined }]).sha256 === null);
-    check('assets 不是数组 → null', pickInstallerAsset(undefined) === null);
+        pickInstallerAsset([{ ...assets[1], digest: undefined }], WIN).sha256 === null);
+    check('assets 不是数组 → null', pickInstallerAsset(undefined, WIN) === null);
+
+    // A release carries one installer per platform; each machine gets its own.
+    const dmg = (arch) => ({
+        name: `4RouterAi-1.2.7-mac-${arch}.dmg`,
+        browser_download_url: `https://github.com/x/y/releases/download/v1/4RouterAi-1.2.7-mac-${arch}.dmg`,
+        size: 456,
+        digest: `sha256:${'b'.repeat(64)}`,
+    });
+    const mixed = [...assets, dmg('arm64'), dmg('x64')];
+    const pick = (platform, arch) => pickInstallerAsset(mixed, { platform, arch })?.name;
+    check('Windows 取 .exe，不取 .dmg', pick('win32', 'x64') === '4RouterAi.Setup.1.2.4.exe', pick('win32', 'x64'));
+    check('Apple 芯片取 arm64 的 .dmg', pick('darwin', 'arm64') === '4RouterAi-1.2.7-mac-arm64.dmg', pick('darwin', 'arm64'));
+    check('Intel Mac 取 x64 的 .dmg', pick('darwin', 'x64') === '4RouterAi-1.2.7-mac-x64.dmg', pick('darwin', 'x64'));
+    check('.dmg 带上自己的 digest',
+        pickInstallerAsset(mixed, { platform: 'darwin', arch: 'arm64' }).sha256 === 'b'.repeat(64));
+    check('Mac 上没有本机架构的 .dmg 时不拿别的安装包充数',
+        pickInstallerAsset([...assets, dmg('x64')], { platform: 'darwin', arch: 'arm64' }) === null);
+    check('其他平台没有安装包', pick('linux', 'x64') === undefined);
 
     console.log('\n[3] Download verification');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), '4router-update-'));
