@@ -15,7 +15,7 @@
         "build:renderer": "vite build",
         "bundle-tools": "node scripts/bundle-tools.mjs",
         "sign:remote-config": "node scripts/sign-remote-config.mjs",
-        "verify": "npm run build && node scripts/verify-web-auth.cjs && node scripts/verify-version.cjs && node scripts/verify-update-signing.cjs && node scripts/verify-update-integrity.cjs && node scripts/verify-update-net.cjs && node scripts/verify-codex-config.cjs && node scripts/verify-remote-config.cjs",
+        "verify": "npm run build && node scripts/verify-web-auth.cjs && node scripts/verify-version.cjs && node scripts/verify-update-signing.cjs && node scripts/verify-update-integrity.cjs && node scripts/verify-update-net.cjs && node scripts/verify-codex-config.cjs && node scripts/verify-remote-config.cjs && node scripts/verify-tool-update.cjs",
         "verify:remote": "npm run build && node scripts/verify-web-auth.cjs",
         "package": "npm run build && npm run bundle-tools && electron-builder --win",
         "package:mac": "bash scripts/build-mac.sh",
