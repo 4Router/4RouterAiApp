@@ -5,7 +5,7 @@ import * as os from 'os';
 import { ConfigStore } from './config-store';
 import { isNewerVersion } from './version-compare';
 import { diffRemoteConfig, pendingChanges, resolveChanges, type ConfigChange, type RecommendableSettings } from './remote-config';
-import { pickInstallerAsset, verifyDownloadedAsset, InstallTarget, ReleaseAsset } from './update-integrity';
+import { assetFileName, pickInstallerAsset, verifyDownloadedAsset, InstallTarget, ReleaseAsset } from './update-integrity';
 import { downloadResumable, getText, NetOptions, probeSource, rankProbes } from './update-net';
 
 const GITHUB_API_URL = 'https://api.github.com/repos/4Router/4RouterAiApp/releases/latest';
@@ -201,7 +201,7 @@ export class AppUpdater {
         }
 
         try {
-            const fileName = decodeURIComponent(path.basename(new URL(asset.url).pathname))
+            const fileName = assetFileName(asset.url)
                 || (process.platform === 'darwin' ? '4RouterAi.dmg' : '4RouterAi-Setup.exe');
             const filePath = path.join(os.tmpdir(), fileName);
             const partPath = `${filePath}.part`;

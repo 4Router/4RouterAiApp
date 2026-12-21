@@ -10,6 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const {
+    assetFileName,
     isGithubReleaseUrl,
     parseSha256Digest,
     pickInstallerAsset,
@@ -91,6 +92,17 @@ async function rejects(promise) {
     check('明文 http 的安装包不选', elsewhere('http://github.com/x/y/releases/download/v1/s.exe') === null);
     check('github.com 上非 release 下载的地址不选', elsewhere('https://github.com/x/y/raw/main/s.exe') === null);
     check('isGithubReleaseUrl 认可正常的 release 地址', isGithubReleaseUrl(assets[1].browser_download_url));
+
+    console.log('\n[2b] File name for the download');
+    // The installer is saved in the temp directory under a name taken from
+    // its URL, so the name must stay a single path component.
+    const at = (leaf) => `https://github.com/x/y/releases/download/v1/${leaf}`;
+    check('普通文件名原样使用', assetFileName(at('4RouterAi.Setup.1.2.4.exe')) === '4RouterAi.Setup.1.2.4.exe');
+    check('百分号编码被解码', assetFileName(at('4RouterAi%20Setup.exe')) === '4RouterAi Setup.exe');
+    check('解码后带路径分隔符 → 不用',
+        assetFileName(at('..%2F..%2Fevil.exe')) === '' && assetFileName(at('a%5Cb.exe')) === '');
+    check('. 和 .. → 不用', assetFileName(at('%2E%2E')) === '' && assetFileName(at('.')) === '');
+    check('坏的编码或地址 → 不用', assetFileName(at('%E0%A4%A')) === '' && assetFileName('not a url') === '');
 
     console.log('\n[3] Download verification');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), '4router-update-'));

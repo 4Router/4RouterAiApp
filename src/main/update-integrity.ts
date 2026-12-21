@@ -39,6 +39,22 @@ export function isGithubReleaseUrl(url: string): boolean {
     return /^https:\/\/github\.com\/[^/?#]+\/[^/?#]+\/releases\/download\/[^?#]+$/.test(url);
 }
 
+/**
+ * File name to save an asset under, taken from its URL, or '' when that
+ * would not be a plain name. The file is created in the temp directory and
+ * a decoded name can hold separators again (%2F, %5C), so only a single
+ * path component is accepted.
+ */
+export function assetFileName(url: string): string {
+    let name: string;
+    try {
+        name = decodeURIComponent(new URL(url).pathname.split('/').pop() || '');
+    } catch {
+        return '';
+    }
+    return /^[^\\\/:*?"<>|\u0000-\u001f]+$/.test(name) && name !== '.' && name !== '..' ? name : '';
+}
+
 /** The machine an installer is picked for. */
 export interface InstallTarget {
     /** `process.platform` of the running app. */
