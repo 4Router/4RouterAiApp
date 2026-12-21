@@ -12,12 +12,19 @@ const os = require('os');
 const path = require('path');
 
 const APPDATA = fs.mkdtempSync(path.join(os.tmpdir(), '4router-remotecfg-'));
-process.env.APPDATA = APPDATA;
+// Point the tools' config root into the temp dir: %APPDATA% on Windows,
+// $HOME (→ ~/Library/Application Support, ~/.config) everywhere else.
+if (process.platform === 'win32') {
+    process.env.APPDATA = APPDATA;
+} else {
+    process.env.HOME = APPDATA;
+    delete process.env.XDG_CONFIG_HOME;
+}
 
 const {
     normalizeEffortLevel, diffRemoteConfig, pendingChanges, resolveChanges,
 } = require('../dist/main/remote-config');
-const { ToolManager } = require('../dist/main/tool-manager');
+const { ToolManager, getAppDataRoot } = require('../dist/main/tool-manager');
 
 let passed = 0;
 let failed = 0;
@@ -90,6 +97,12 @@ check('accepting later applies it', later.settings.ccEffortLevel === 'max');
 check('and clears the refusal', !('ccEffortLevel' in later.declined), JSON.stringify(later.declined));
 
 console.log('\n[6] Claude Code gets the effort level in lower case');
+// The launch below rewrites claude-home/settings.json, so it must never run
+// against a real config directory.
+if (!getAppDataRoot().startsWith(APPDATA)) {
+    console.error(`Refusing to run: config root ${getAppDataRoot()} is outside ${APPDATA}`);
+    process.exit(1);
+}
 function launchClaude(effortSetting) {
     const root = path.join(APPDATA, 'bundled-tools');
     for (const parts of [
@@ -108,7 +121,7 @@ function launchClaude(effortSetting) {
         get: (key) => (key === 'ccEffortLevel' ? effortSetting : undefined),
     };
     new ToolManager(root, store).getLaunchConfig('claude-code');
-    const settings = JSON.parse(fs.readFileSync(path.join(APPDATA, '4RouterAi', 'claude-home', 'settings.json'), 'utf-8'));
+    const settings = JSON.parse(fs.readFileSync(path.join(getAppDataRoot(), 'claude-home', 'settings.json'), 'utf-8'));
     return settings.env.CLAUDE_CODE_EFFORT_LEVEL;
 }
 check('stored "MAX" → max', launchClaude('MAX') === 'max');
