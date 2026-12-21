@@ -39,6 +39,7 @@ resources/bundled-tools/
 .env
 .env.local
 .env.*.local
+*.pem
 
 # ========================
 # Logs

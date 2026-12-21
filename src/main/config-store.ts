@@ -13,6 +13,10 @@ interface ConfigSchema {
     codexReasoningEffort: string;
     codexVerbosity: string;
     ccEffortLevel: string;
+    /** Remote-config recommendations the user turned down: configKey → value. */
+    remoteConfigDeclined: Record<string, string>;
+    /** Highest verified remote-config.json revision seen (anti-rollback floor). */
+    remoteConfigRevision: number;
     fontSize: number;
     fontFamily: string;
     ccBypassPermissions: boolean;
@@ -41,7 +45,7 @@ interface ConfigSchema {
  * Both channels are reachable from a remote browser, so anything here needs a
  * dedicated accessor that the handler table can gate separately.
  */
-const PROTECTED_KEYS = new Set(['encryptedKeys', 'webToken', 'webDevices', 'webPathPrefix']);
+const PROTECTED_KEYS = new Set(['encryptedKeys', 'webToken', 'webDevices', 'webPathPrefix', 'remoteConfigRevision']);
 
 const defaults: ConfigSchema = {
     theme: 'light',
@@ -54,8 +58,10 @@ const defaults: ConfigSchema = {
     codexReasoningEffort: 'xhigh',
     codexVerbosity: 'high',
     ccEffortLevel: 'high',
+    remoteConfigDeclined: {},
+    remoteConfigRevision: 0,
     fontSize: 14,
-    fontFamily: 'Cascadia Code, Consolas, monospace',
+    fontFamily: 'Cascadia Code, Consolas, Menlo, monospace',
     ccBypassPermissions: false,
     codexBypassPermissions: false,
     firstLaunch: true,
@@ -146,6 +152,17 @@ export class ConfigStore {
         this.store.set('webPathPrefix', prefix);
     }
 
+    getRemoteConfigRevision(): number {
+        const rev = this.store.get('remoteConfigRevision', 0);
+        return typeof rev === 'number' && Number.isSafeInteger(rev) && rev >= 0 ? rev : 0;
+    }
+
+    setRemoteConfigRevision(revision: number): void {
+        if (Number.isSafeInteger(revision) && revision > this.getRemoteConfigRevision()) {
+            this.store.set('remoteConfigRevision', revision);
+        }
+    }
+
     /**
      * Store API key using Electron's safeStorage for encryption.
      * Falls back to plain storage if encryption is unavailable.
@@ -181,6 +198,17 @@ export class ConfigStore {
         } catch {
             return null;
         }
+    }
+
+    /**
+     * Forget a provider's API key. Storing '' instead does not work: both the
+     * encrypted and the `plain:` form of an empty string are non-empty, so
+     * hasApiKey() would keep reporting the key as present.
+     */
+    removeApiKey(provider: string): void {
+        const encryptedKeys = this.store.get('encryptedKeys', {});
+        delete encryptedKeys[provider];
+        this.store.set('encryptedKeys', encryptedKeys);
     }
 
     hasApiKey(provider: string): boolean {

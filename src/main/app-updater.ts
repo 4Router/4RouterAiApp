@@ -1,57 +1,27 @@
 import { app, shell, BrowserWindow } from 'electron';
-import * as https from 'https';
-import * as http from 'http';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { ConfigStore } from './config-store';
 import { isNewerVersion } from './version-compare';
-
-const GITHUB_API_URL = 'https://api.github.com/repos/4Router/4RouterAiApp/releases/latest';
-const REMOTE_CONFIG_URL = 'https://raw.githubusercontent.com/4Router/4RouterAiApp/main/remote-config.json';
-
-/**
- * All Chinese GitHub proxy/mirror services for speed testing.
- * Each entry is [name, baseUrl].
- */
-const PROXY_MIRRORS: [string, string][] = [
-    ['Gh-Proxy', 'https://gh-proxy.com/'],
-    ['BGithub', 'https://bgithub.xyz/'],
-    ['Ghfast', 'https://ghfast.top/'],
-    ['GhProxy', 'https://ghproxy.com/'],
-    ['GhProxyNet', 'https://ghproxy.net/'],
-    ['GhProxyMirror', 'https://mirror.ghproxy.com/'],
-    ['Flash', 'https://flash.aaswordsman.org/'],
-    ['GitMirror', 'https://hub.gitmirror.com/'],
-    ['Moeyy', 'https://github.moeyy.xyz/'],
-    ['Workers', 'https://github.abskoop.workers.dev/'],
-    ['H233', 'https://gh.h233.eu.org/'],
-    ['Gh1888866', 'https://ghproxy.1888866.xyz/'],
-    ['GhProxyCfd', 'https://ghproxy.cfd/'],
-    ['BokiMoe', 'https://github.boki.moe/'],
-    ['GhProxyNetHyphen', 'https://gh-proxy.net/'],
-    ['JasonZeng', 'https://gh.jasonzeng.dev/'],
-    ['Monlor', 'https://gh.monlor.com/'],
-    ['FastGitCc', 'https://fastgit.cc/'],
-    ['Tbedu', 'https://github.tbedu.top/'],
-    ['FirewallLxstd', 'https://firewall.lxstd.org/'],
-    ['Ednovas', 'https://github.ednovas.xyz/'],
-    ['GeekerTao', 'https://ghfile.geekertao.top/'],
-    ['Chjina', 'https://gh.chjina.com/'],
-    ['Hwinzniej', 'https://ghpxy.hwinzniej.top/'],
-    ['CrashMc', 'https://cdn.crashmc.com/'],
-    ['Yylx', 'https://git.yylx.win/'],
-    ['Mrhjx', 'https://gitproxy.mrhjx.cn/'],
-    ['Cxkpro', 'https://ghproxy.cxkpro.top/'],
-    ['Xxooo', 'https://gh.xxooo.cf/'],
-    ['Limoruirui', 'https://github.limoruirui.com/'],
-    ['Llkk', 'https://gh.llkk.cc/'],
-    ['Npee', 'https://down.npee.cn/?'],
-    ['Nxnow', 'https://gh.nxnow.top/'],
-    ['Zwy', 'https://gh.zwy.one/'],
-    ['Monkeyray', 'https://ghproxy.monkeyray.net/'],
-    ['Xx9527', 'https://gh.xx9527.cn/'],
-];
+import { diffRemoteConfig, pendingChanges, resolveChanges, type ConfigChange, type RecommendableSettings } from './remote-config';
+import { assetFileName, pickManifestAsset, verifyDownloadedAsset, InstallTarget, ReleaseAsset } from './update-integrity';
+import {
+    MANIFEST_DIRECT_URLS,
+    REMOTE_CONFIG_DIRECT_URL,
+    allowedRedirectHostFor,
+    buildDownloadCandidates,
+    manifestCdnUrls,
+    manifestMirrorUrls,
+    remoteConfigCdnUrls,
+} from './update-mirrors';
+import { downloadResumable, getText, NetOptions, probeSource, rankProbes } from './update-net';
+import {
+    TRUSTED_SIGNING_KEYS,
+    verifyReleaseManifest,
+    verifyRemoteConfig,
+    type ReleaseManifestPayload,
+} from './update-signing';
 
 export interface UpdateCheckResult {
     hasUpdate: boolean;
@@ -67,98 +37,70 @@ export interface DownloadResult {
     error?: string;
 }
 
-
 /**
- * Helper: make an HTTPS GET request and return the response body as a string.
- * Supports optional HTTP(S) proxy.
+ * Race several candidate fetchers, returning the best verified result:
+ * once the first valid answer arrives, wait briefly (`settleMs`) for any
+ * slightly slower peer so a stale CDN edge cannot shadow a fresher release.
  */
-function httpsGet(url: string, proxy?: string): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> {
-    return new Promise((resolve, reject) => {
-        const parsedUrl = new URL(url);
-        const options: https.RequestOptions = {
-            hostname: parsedUrl.hostname,
-            port: parsedUrl.port || 443,
-            path: parsedUrl.pathname + parsedUrl.search,
-            method: 'GET',
-            headers: {
-                'User-Agent': `4RouterAi/${app.getVersion()}`,
-                'Accept': 'application/vnd.github.v3+json',
-            },
-            timeout: 15000,
+async function raceBest<T>(
+    attempts: Array<Promise<T | null>>,
+    isBetter: (candidate: T, current: T) => boolean,
+    settleMs: number = 800,
+): Promise<T | null> {
+    if (attempts.length === 0) return null;
+    return new Promise((resolve) => {
+        let best: T | null = null;
+        let pending = attempts.length;
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            resolve(best);
         };
 
-        // Use proxy if configured
-        if (proxy) {
-            try {
-                const proxyUrl = new URL(proxy);
-                options.hostname = proxyUrl.hostname;
-                options.port = parseInt(proxyUrl.port) || (proxyUrl.protocol === 'https:' ? 443 : 80);
-                options.path = url; // Full URL as path for proxy
-                (options.headers as Record<string, string>)['Host'] = parsedUrl.hostname;
-            } catch { /* ignore invalid proxy */ }
+        for (const attempt of attempts) {
+            attempt
+                .then((val) => {
+                    if (val !== null && (best === null || isBetter(val, best))) {
+                        best = val;
+                    }
+                    if (best !== null && !timer) {
+                        timer = setTimeout(finish, settleMs);
+                    }
+                })
+                .catch(() => { /* individual source failed */ })
+                .finally(() => {
+                    pending--;
+                    if (pending === 0) finish();
+                });
         }
-
-        const req = https.request(options, (res) => {
-            let body = '';
-            res.on('data', (chunk: Buffer) => { body += chunk.toString(); });
-            res.on('end', () => {
-                resolve({ statusCode: res.statusCode || 0, headers: res.headers, body });
-            });
-        });
-
-        req.on('error', reject);
-        req.on('timeout', () => { req.destroy(); reject(new Error('Request timed out')); });
-        req.end();
     });
 }
 
 /**
- * Helper: speed-test a single proxy mirror with a HEAD request.
- * Returns the response time in ms, or Infinity on failure.
+ * Dedicated per-user directory for verified installer downloads.
+ * Rejects symlinks so another local process cannot redirect writes elsewhere.
  */
-function testMirrorSpeed(mirrorBaseUrl: string, downloadUrl: string, timeoutMs: number = 5000): Promise<{ name: string; url: string; timeMs: number }> {
-    return new Promise((resolve) => {
-        const proxiedUrl = mirrorBaseUrl + downloadUrl;
-        const parsedUrl = new URL(proxiedUrl);
-        const isHttps = parsedUrl.protocol === 'https:';
-        const lib = isHttps ? https : http;
-
-        const start = Date.now();
-        const options: http.RequestOptions = {
-            hostname: parsedUrl.hostname,
-            port: parsedUrl.port || (isHttps ? 443 : 80),
-            path: parsedUrl.pathname + parsedUrl.search,
-            method: 'HEAD',
-            headers: { 'User-Agent': `4RouterAi/${app.getVersion()}` },
-            timeout: timeoutMs,
-        };
-
-        const req = lib.request(options, (res) => {
-            const timeMs = Date.now() - start;
-            // Accept 2xx and 3xx as success
-            const code = res.statusCode || 0;
-            if (code >= 200 && code < 400) {
-                resolve({ name: mirrorBaseUrl, url: proxiedUrl, timeMs });
-            } else {
-                resolve({ name: mirrorBaseUrl, url: proxiedUrl, timeMs: Infinity });
-            }
-            res.resume(); // Consume response to free memory
-        });
-
-        req.on('error', () => {
-            resolve({ name: mirrorBaseUrl, url: proxiedUrl, timeMs: Infinity });
-        });
-        req.on('timeout', () => {
-            req.destroy();
-            resolve({ name: mirrorBaseUrl, url: proxiedUrl, timeMs: Infinity });
-        });
-        req.end();
-    });
+function ensurePrivateDownloadDir(): string {
+    const dir = path.join(os.tmpdir(), '4RouterAi-updates');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+        throw new Error('更新下载目录异常，拒绝写入');
+    }
+    return dir;
 }
 
 export class AppUpdater {
     private configStore: ConfigStore;
     private mainWindow: BrowserWindow | null = null;
+    /** Signed installer of the newer release last seen by checkForUpdate. */
+    private latestAsset: ReleaseAsset | null = null;
+    /** Optional mirror list carried by the last verified release manifest. */
+    private latestMirrors: string[] | undefined = undefined;
 
     constructor(configStore: ConfigStore) {
         this.configStore = configStore;
@@ -168,182 +110,222 @@ export class AppUpdater {
         this.mainWindow = win;
     }
 
+    /** Proxy, User-Agent, and redirect host allowlist shared by every updater request. */
+    private netOptions(headers: Record<string, string> = {}): NetOptions {
+        const proxy = (this.configStore.get('proxy') as string | undefined)?.trim();
+        return {
+            proxy: proxy || undefined,
+            headers: { 'User-Agent': `4RouterAi/${app.getVersion()}`, ...headers },
+            allowedHosts: (hostname, initialUrl) => allowedRedirectHostFor(initialUrl)(hostname),
+        };
+    }
+
     /**
-     * Check the latest GitHub release for updates.
+     * What this machine installs. An Intel build running under Rosetta on
+     * Apple silicon is steered to the native arm64 image.
+     */
+    private installTarget(): InstallTarget {
+        return {
+            platform: process.platform,
+            arch: app.runningUnderARM64Translation ? 'arm64' : process.arch,
+        };
+    }
+
+    /**
+     * Check for updates using an Ed25519-signed `update-manifest.json`.
+     *
+     * Direct GitHub is tried first; if unreachable (e.g. mainland China without
+     * a proxy), institutional jsDelivr CDN nodes and curated mirrors are tried
+     * as fallback. Because the manifest carries an Ed25519 signature verified
+     * against our hardcoded public key, no mirror can forge a version or hash.
      */
     async checkForUpdate(): Promise<UpdateCheckResult> {
         const currentVersion = app.getVersion();
-        const proxy = this.configStore.get('proxy') as string | undefined;
+        const unknown = { hasUpdate: false, currentVersion, latestVersion: 'unknown', releaseNotes: '', downloadUrl: '' };
 
         try {
-            const resp = await httpsGet(GITHUB_API_URL, proxy || undefined);
+            const manifest = await this.fetchSignedManifest();
+            if (!manifest) return unknown;
 
-            if (resp.statusCode !== 200) {
-                console.error(`[AppUpdater] GitHub API returned ${resp.statusCode}`);
-                return { hasUpdate: false, currentVersion, latestVersion: 'unknown', releaseNotes: '', downloadUrl: '' };
-            }
+            const latestVersion = manifest.version;
+            const releaseNotes = manifest.releaseNotes || '';
 
-            const release = JSON.parse(resp.body);
-            const latestVersion = (release.tag_name || '').replace(/^v/, '');
-            const releaseNotes = release.body || '';
-
-            // Find .exe asset for Windows
-            let downloadUrl = '';
-            if (release.assets && Array.isArray(release.assets)) {
-                const exeAsset = release.assets.find((a: any) =>
-                    a.name && (a.name.endsWith('.exe') || a.name.endsWith('.zip')) && a.browser_download_url
-                );
-                if (exeAsset) {
-                    downloadUrl = exeAsset.browser_download_url;
-                }
-            }
-
-            // Only a strictly newer release counts. Comparing for inequality
-            // used to flag a *downgrade* as an update whenever the local build
-            // ran ahead of the published tag.
+            // Strictly newer only (anti-downgrade).
             const hasUpdate = isNewerVersion(latestVersion, currentVersion);
+            if (hasUpdate) {
+                this.latestAsset = pickManifestAsset(manifest, this.installTarget());
+                this.latestMirrors = manifest.mirrors;
+            } else {
+                this.latestAsset = null;
+                this.latestMirrors = undefined;
+            }
 
+            const downloadUrl = this.latestAsset?.url || '';
             console.log(`[AppUpdater] current=${currentVersion}, latest=${latestVersion}, hasUpdate=${hasUpdate}`);
 
             return { hasUpdate, currentVersion, latestVersion, releaseNotes, downloadUrl };
         } catch (err) {
             console.error('[AppUpdater] Failed to check for update:', err);
-            return { hasUpdate: false, currentVersion, latestVersion: 'unknown', releaseNotes: '', downloadUrl: '' };
+            return unknown;
         }
     }
 
+    private async fetchVerifiedManifestFrom(url: string, idleTimeoutMs: number): Promise<ReleaseManifestPayload | null> {
+        try {
+            const resp = await getText(url, { ...this.netOptions(), idleTimeoutMs, maxBytes: 512 * 1024 });
+            if (resp.statusCode !== 200 || !resp.body) return null;
+            const parsed = JSON.parse(resp.body);
+            const verified = verifyReleaseManifest(parsed, TRUSTED_SIGNING_KEYS);
+            if (!verified) {
+                console.warn(`[AppUpdater] Rejected invalid or unsigned manifest from ${url}`);
+                return null;
+            }
+            return verified;
+        } catch {
+            return null;
+        }
+    }
+
+    private async fetchSignedManifest(): Promise<ReleaseManifestPayload | null> {
+        const newerManifest = (a: ReleaseManifestPayload, b: ReleaseManifestPayload) =>
+            isNewerVersion(a.version, b.version);
+
+        // Step 1: Direct GitHub first (keeps direct/proxied users off third-party CDNs).
+        const direct = await raceBest(
+            MANIFEST_DIRECT_URLS.map(url => this.fetchVerifiedManifestFrom(url, 6000)),
+            newerManifest,
+            500,
+        );
+        if (direct) return direct;
+
+        // Step 2: Institutional jsDelivr CDN nodes + curated mirrors (all Ed25519-verified).
+        const fallbackUrls = [...manifestCdnUrls(), ...manifestMirrorUrls()];
+        return raceBest(
+            fallbackUrls.map(url => this.fetchVerifiedManifestFrom(url, 10000)),
+            newerManifest,
+            800,
+        );
+    }
+
     /**
-     * Speed-test all proxy mirrors and return the fastest one.
+     * Probe usable download sources with a 16 KiB ranged GET.
+     * When the user configured a proxy, try direct GitHub first so download
+     * traffic doesn't touch third-party mirrors unless direct fails.
      */
-    async findFastestProxy(downloadUrl: string): Promise<string> {
-        console.log(`[AppUpdater] Speed testing ${PROXY_MIRRORS.length} proxy mirrors...`);
+    private async rankSources(asset: ReleaseAsset): Promise<string[]> {
+        const candidates = buildDownloadCandidates(asset.url, this.latestMirrors);
+        const magic = asset.name.endsWith('.exe') ? Buffer.from('MZ') : undefined;
+        const opts = { ...this.netOptions(), idleTimeoutMs: 8000 };
 
         this.sendProgress(-1, '正在测速选择最快的下载节点...');
 
-        const results = await Promise.all(
-            PROXY_MIRRORS.map(([_name, baseUrl]) => testMirrorSpeed(baseUrl, downloadUrl))
-        );
-
-        // Sort by response time
-        results.sort((a, b) => a.timeMs - b.timeMs);
-
-        const best = results[0];
-        if (best && best.timeMs !== Infinity) {
-            console.log(`[AppUpdater] Fastest mirror: ${best.name} (${best.timeMs}ms)`);
-            return best.url;
+        if (opts.proxy) {
+            const directProbe = await probeSource(asset.url, { size: asset.size, magic }, opts);
+            if (directProbe) {
+                console.log(`[AppUpdater] Direct GitHub via proxy passed probe (${directProbe.timeMs}ms)`);
+                return candidates;
+            }
         }
 
-        // Fallback: try direct download URL
-        console.log('[AppUpdater] No proxy mirrors responded, falling back to direct URL');
-        return downloadUrl;
+        console.log(`[AppUpdater] Probing ${candidates.length} download source(s)...`);
+        const ranked = rankProbes(await Promise.all(
+            candidates.map(url => probeSource(url, { size: asset.size, magic }, opts))
+        ));
+
+        if (ranked.length === 0) {
+            console.log('[AppUpdater] No source passed the probe; trying candidates in order');
+            return candidates;
+        }
+        console.log(`[AppUpdater] ${ranked.length} usable source(s), fastest: ${ranked[0]}`);
+        return [...ranked, ...candidates.filter(url => !ranked.includes(url))];
     }
 
     /**
-     * Download update installer via the fastest proxy mirror.
+     * Download the update installer, verify it against the exact byte size and
+     * SHA-256 digest from the Ed25519-signed release manifest, and only then
+     * open it.
      */
     async downloadUpdate(downloadUrl: string): Promise<DownloadResult> {
-        try {
-            // Step 1: Find fastest proxy
-            const finalUrl = await this.findFastestProxy(downloadUrl);
-            console.log(`[AppUpdater] Downloading from: ${finalUrl}`);
+        const asset = this.latestAsset;
+        if (!asset || asset.url !== downloadUrl) {
+            return { success: false, error: '更新信息已过期，请重新检查更新' };
+        }
 
-            // Step 2: Download the file
-            const fileName = path.basename(new URL(downloadUrl).pathname) || '4RouterAi-Setup.exe';
-            const filePath = path.join(os.tmpdir(), fileName);
+        try {
+            const downloadDir = ensurePrivateDownloadDir();
+            const fileName = assetFileName(asset.url)
+                || (process.platform === 'darwin' ? '4RouterAi.dmg' : '4RouterAi-Setup.exe');
+            const filePath = path.join(downloadDir, fileName);
+            const partPath = `${filePath}.part`;
+
+            // Reuse an earlier download only if it still passes full SHA-256 verification.
+            if (fs.existsSync(filePath)) {
+                try {
+                    await verifyDownloadedAsset(filePath, asset);
+                    return this.launchInstaller(filePath);
+                } catch {
+                    fs.rmSync(filePath, { force: true });
+                }
+            }
+
+            const sources = await this.rankSources(asset);
 
             this.sendProgress(0, `正在下载 ${fileName}...`);
+            if (await this.downloadAndVerify(sources, partPath, asset)) {
+                fs.renameSync(partPath, filePath);
+                return this.launchInstaller(filePath);
+            }
 
-            await this.downloadFile(finalUrl, filePath);
-
-            this.sendProgress(100, '下载完成！');
-
-            // Step 3: Open the downloaded file
-            shell.openPath(filePath);
-
-            return { success: true, filePath };
+            console.warn('[AppUpdater] Assembled download failed verification; retrying each source alone');
+            for (const source of sources) {
+                this.sendProgress(0, '校验未通过，正在更换下载源...');
+                if (await this.downloadAndVerify([source], partPath, asset)) {
+                    fs.renameSync(partPath, filePath);
+                    return this.launchInstaller(filePath);
+                }
+            }
+            throw new Error('所有下载源的安装包都未通过 SHA-256 校验');
         } catch (err: any) {
             console.error('[AppUpdater] Download failed:', err);
             return { success: false, error: err.message || String(err) };
         }
     }
 
-    /**
-     * Download a file with progress reporting. Follows redirects.
-     */
-    private downloadFile(url: string, destPath: string, redirectCount: number = 0): Promise<void> {
-        if (redirectCount > 5) {
-            return Promise.reject(new Error('Too many redirects'));
-        }
-
-        return new Promise((resolve, reject) => {
-            const parsedUrl = new URL(url);
-            const isHttps = parsedUrl.protocol === 'https:';
-            const lib = isHttps ? https : http;
-
-            const options: http.RequestOptions = {
-                hostname: parsedUrl.hostname,
-                port: parsedUrl.port || (isHttps ? 443 : 80),
-                path: parsedUrl.pathname + parsedUrl.search,
-                method: 'GET',
-                headers: { 'User-Agent': `4RouterAi/${app.getVersion()}` },
-                timeout: 60000,
-            };
-
-            const req = lib.request(options, (res) => {
-                // Follow redirects
-                if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                    res.resume();
-                    this.downloadFile(res.headers.location, destPath, redirectCount + 1)
-                        .then(resolve)
-                        .catch(reject);
-                    return;
+    private async downloadAndVerify(sources: string[], partPath: string, asset: ReleaseAsset): Promise<boolean> {
+        let lastPercent = -1;
+        await downloadResumable(sources, partPath, {
+            ...this.netOptions(),
+            expectedSize: asset.size,
+            onProgress: (received, total) => {
+                if (total <= 0) return;
+                const percent = Math.floor((received / total) * 100);
+                if (percent !== lastPercent) {
+                    lastPercent = percent;
+                    this.sendProgress(percent);
                 }
-
-                if (!res.statusCode || res.statusCode >= 400) {
-                    res.resume();
-                    reject(new Error(`HTTP ${res.statusCode}`));
-                    return;
-                }
-
-                const totalBytes = parseInt(res.headers['content-length'] || '0', 10);
-                let downloadedBytes = 0;
-                let lastProgressPercent = 0;
-
-                const file = fs.createWriteStream(destPath);
-                res.pipe(file);
-
-                res.on('data', (chunk: Buffer) => {
-                    downloadedBytes += chunk.length;
-                    if (totalBytes > 0) {
-                        const percent = Math.round((downloadedBytes / totalBytes) * 100);
-                        if (percent !== lastProgressPercent) {
-                            lastProgressPercent = percent;
-                            this.sendProgress(percent);
-                        }
-                    }
-                });
-
-                file.on('finish', () => {
-                    file.close();
-                    resolve();
-                });
-
-                file.on('error', (err) => {
-                    fs.unlink(destPath, () => { /* ignore */ });
-                    reject(err);
-                });
-            });
-
-            req.on('error', (err) => {
-                fs.unlink(destPath, () => { /* ignore */ });
-                reject(err);
-            });
-            req.on('timeout', () => {
-                req.destroy();
-                reject(new Error('Download timed out'));
-            });
-            req.end();
+            },
+            onRetry: (offset, err) => {
+                console.warn(`[AppUpdater] Transfer interrupted at ${offset} bytes:`, err);
+                this.sendProgress(lastPercent, `网络中断，正在续传（已下载 ${Math.max(lastPercent, 0)}%）...`);
+            },
         });
+
+        this.sendProgress(100, '正在校验安装包...');
+        try {
+            await verifyDownloadedAsset(partPath, asset);
+            return true;
+        } catch (err) {
+            console.error('[AppUpdater] Verification failed:', err);
+            fs.rmSync(partPath, { force: true });
+            return false;
+        }
+    }
+
+    /** Opens the verified file: runs the installer on Windows, mounts the disk image on macOS. */
+    private launchInstaller(filePath: string): DownloadResult {
+        this.sendProgress(100, '下载完成！');
+        shell.openPath(filePath);
+        return { success: true, filePath };
     }
 
     private sendProgress(percent: number, message?: string) {
@@ -352,93 +334,65 @@ export class AppUpdater {
         }
     }
 
+    private async fetchVerifiedRemoteConfigFrom(
+        url: string,
+        minRevision: number,
+        idleTimeoutMs: number,
+    ): Promise<{ raw: Record<string, any>; revision: number } | null> {
+        try {
+            const resp = await getText(url, { ...this.netOptions(), idleTimeoutMs, maxBytes: 256 * 1024 });
+            if (resp.statusCode !== 200 || !resp.body) return null;
+            const parsed = JSON.parse(resp.body);
+            const verified = verifyRemoteConfig(parsed, TRUSTED_SIGNING_KEYS, minRevision);
+            if (!verified) {
+                console.warn(`[AppUpdater] Rejected invalid, unsigned, or stale remote-config from ${url}`);
+                return null;
+            }
+            return { raw: parsed, revision: verified.revision };
+        } catch {
+            return null;
+        }
+    }
+
     /**
-     * Fetch remote model config from GitHub and compare with local settings.
-     * Returns a list of changes if the remote config differs.
+     * Fetch the Ed25519-signed remote-config.json from GitHub (or institutional
+     * jsDelivr CDN nodes if GitHub is unreachable) and compare with local
+     * settings. Unsigned, tampered, or rolled-back configs are rejected.
      */
     async checkRemoteConfig(): Promise<{ hasChanges: boolean; changes: ConfigChange[]; remoteConfig: Record<string, any> }> {
         const noResult = { hasChanges: false, changes: [] as ConfigChange[], remoteConfig: {} };
 
         try {
-            // Race all proxy mirrors + direct URL to get the fastest response
-            const configUrl = REMOTE_CONFIG_URL;
-            const fetchAttempts = [
-                // Direct fetch
-                httpsGet(configUrl).catch(() => null),
-                // Through mirrors
-                ...PROXY_MIRRORS.map(([_name, baseUrl]) =>
-                    httpsGet(baseUrl + configUrl).catch(() => null)
-                ),
-            ];
+            const minRevision = Math.max(1, this.configStore.getRemoteConfigRevision());
 
-            // Use Promise.any to get the first successful response
-            const resp = await Promise.any(
-                fetchAttempts.map(async (attempt) => {
-                    const r = await attempt;
-                    if (r && r.statusCode === 200 && r.body) return r;
-                    throw new Error('not ok');
-                })
-            );
+            // Step 1: Direct GitHub raw first (never contacts third-party CDNs when reachable).
+            let fetched = await this.fetchVerifiedRemoteConfigFrom(REMOTE_CONFIG_DIRECT_URL, minRevision, 4000);
 
-            console.log('[AppUpdater] Remote config fetched successfully');
-            const remoteConfig = JSON.parse(resp.body);
-            const changes: ConfigChange[] = [];
-
-            // Compare models
-            if (remoteConfig.models) {
-                const localModels = (this.configStore.get('models') as Record<string, string>) || {};
-                for (const [provider, remoteModel] of Object.entries(remoteConfig.models)) {
-                    const localModel = localModels[provider] || '';
-                    if (localModel !== remoteModel) {
-                        changes.push({
-                            key: `模型 (${provider})`,
-                            configKey: `models.${provider}`,
-                            oldValue: localModel || '(未设置)',
-                            newValue: remoteModel as string,
-                        });
-                    }
-                }
+            // Step 2: Fallback to institutional jsDelivr CDN nodes only (zero personal mirrors).
+            if (!fetched) {
+                fetched = await raceBest(
+                    remoteConfigCdnUrls().map(url => this.fetchVerifiedRemoteConfigFrom(url, minRevision, 10000)),
+                    (a, b) => a.revision > b.revision,
+                    800,
+                );
             }
 
-            // Compare codexReasoningEffort
-            if (remoteConfig.codexReasoningEffort !== undefined) {
-                const local = (this.configStore.get('codexReasoningEffort') as string) || '';
-                if (local !== remoteConfig.codexReasoningEffort) {
-                    changes.push({
-                        key: 'Codex Reasoning Effort',
-                        configKey: 'codexReasoningEffort',
-                        oldValue: local || '(未设置)',
-                        newValue: remoteConfig.codexReasoningEffort,
-                    });
-                }
+            if (!fetched) {
+                console.warn('[AppUpdater] No valid signed remote config available');
+                return noResult;
             }
 
-            // Compare codexVerbosity
-            if (remoteConfig.codexVerbosity !== undefined) {
-                const local = (this.configStore.get('codexVerbosity') as string) || '';
-                if (local !== remoteConfig.codexVerbosity) {
-                    changes.push({
-                        key: 'Codex Verbosity',
-                        configKey: 'codexVerbosity',
-                        oldValue: local || '(未设置)',
-                        newValue: remoteConfig.codexVerbosity,
-                    });
-                }
+            if (fetched.revision > this.configStore.getRemoteConfigRevision()) {
+                this.configStore.setRemoteConfigRevision(fetched.revision);
             }
 
-            // Compare ccEffortLevel
-            if (remoteConfig.ccEffortLevel !== undefined) {
-                const local = (this.configStore.get('ccEffortLevel') as string) || '';
-                if (local !== remoteConfig.ccEffortLevel) {
-                    changes.push({
-                        key: 'Claude Code Effort Level',
-                        configKey: 'ccEffortLevel',
-                        oldValue: local || '(未设置)',
-                        newValue: remoteConfig.ccEffortLevel,
-                    });
-                }
+            const remoteConfig = fetched.raw;
+            console.log(`[AppUpdater] Signed remote config fetched (revision ${fetched.revision})`);
+            const all = diffRemoteConfig(remoteConfig, this.recommendableSettings());
+            const changes = pendingChanges(all, this.configStore.get('remoteConfigDeclined') || {});
+            if (changes.length < all.length) {
+                console.log(`[AppUpdater] Remote config: ${all.length - changes.length} declined recommendation(s) not shown again`);
             }
-
             console.log(`[AppUpdater] Remote config check: ${changes.length} change(s) found`);
             return { hasChanges: changes.length > 0, changes, remoteConfig };
         } catch (err) {
@@ -447,33 +401,42 @@ export class AppUpdater {
         }
     }
 
-    /**
-     * Apply remote config changes to local config store.
-     */
-    applyRemoteConfig(remoteConfig: Record<string, any>): void {
-        if (remoteConfig.models) {
-            const localModels = (this.configStore.get('models') as Record<string, string>) || {};
-            for (const [provider, model] of Object.entries(remoteConfig.models)) {
-                localModels[provider] = model as string;
-            }
-            this.configStore.set('models', localModels);
-        }
-        if (remoteConfig.codexReasoningEffort !== undefined) {
-            this.configStore.set('codexReasoningEffort', remoteConfig.codexReasoningEffort);
-        }
-        if (remoteConfig.codexVerbosity !== undefined) {
-            this.configStore.set('codexVerbosity', remoteConfig.codexVerbosity);
-        }
-        if (remoteConfig.ccEffortLevel !== undefined) {
-            this.configStore.set('ccEffortLevel', remoteConfig.ccEffortLevel);
-        }
-        console.log('[AppUpdater] Remote config applied successfully');
+    private recommendableSettings(): RecommendableSettings {
+        return {
+            models: (this.configStore.get('models') as Record<string, string>) || {},
+            codexReasoningEffort: (this.configStore.get('codexReasoningEffort') as string) || '',
+            codexVerbosity: (this.configStore.get('codexVerbosity') as string) || '',
+            ccEffortLevel: (this.configStore.get('ccEffortLevel') as string) || '',
+        };
     }
-}
 
-export interface ConfigChange {
-    key: string;
-    configKey: string;
-    oldValue: string;
-    newValue: string;
+    /**
+     * Take the recommendations the user ticked (all of them when `accepted`
+     * is omitted) and remember the rest as declined. Re-verifies the Ed25519
+     * signature so an IPC/WebBridge caller cannot apply an unsigned config.
+     */
+    applyRemoteConfig(remoteConfig: Record<string, any>, accepted?: string[]): void {
+        const minRevision = Math.max(1, this.configStore.getRemoteConfigRevision());
+        const verified = verifyRemoteConfig(remoteConfig, TRUSTED_SIGNING_KEYS, minRevision);
+        if (!verified) {
+            console.warn('[AppUpdater] Refusing to apply unsigned, tampered, or stale remote config');
+            return;
+        }
+        if (verified.revision > this.configStore.getRemoteConfigRevision()) {
+            this.configStore.setRemoteConfigRevision(verified.revision);
+        }
+
+        const local = this.recommendableSettings();
+        const changes = diffRemoteConfig(verified, local);
+        const taken = accepted ?? changes.map(change => change.configKey);
+        const { settings, declined } = resolveChanges(
+            local, changes, taken, this.configStore.get('remoteConfigDeclined') || {});
+        this.configStore.set('models', settings.models);
+        this.configStore.set('codexReasoningEffort', settings.codexReasoningEffort);
+        this.configStore.set('codexVerbosity', settings.codexVerbosity);
+        this.configStore.set('ccEffortLevel', settings.ccEffortLevel);
+        this.configStore.set('remoteConfigDeclined', declined);
+        console.log('[AppUpdater] Remote config resolved:', changes.map(change =>
+            `${change.configKey} ${taken.includes(change.configKey) ? 'taken' : 'declined'}`).join(', ') || 'nothing to do');
+    }
 }
