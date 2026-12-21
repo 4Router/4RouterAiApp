@@ -14,6 +14,7 @@ import {
     RegistryProbe,
     buildNpmInstallArgs,
     buildNpmNetworkArgs,
+    buildNpmProxyEnv,
     classifyFsFailure,
     describeInstallTimeout,
     isTimeoutKill,
@@ -825,16 +826,20 @@ export class ToolManager {
         return Promise.all([probe(OFFICIAL_REGISTRY), probe(CHINA_MIRROR_REGISTRY)]);
     }
 
+    private buildNpmEnv(proxy?: string): Record<string, string> {
+        return buildSanitizedEnv(this.buildRuntimeEnv(buildNpmProxyEnv(proxy)));
+    }
+
     private npmViewVersion(packageName: string, registry: string): Promise<string | null> {
         return new Promise((resolve) => {
             const args = [
                 this.getBundledNpmCli(), 'view', packageName, 'version',
-                ...buildNpmNetworkArgs(registry, this.getProxy()),
+                ...buildNpmNetworkArgs(registry),
             ];
             this.runFile(this.getBundledNodeExecutable(), args, {
                 timeout: NPM_VIEW_TIMEOUT_MS,
                 windowsHide: true,
-                env: buildSanitizedEnv(this.buildRuntimeEnv()),
+                env: this.buildNpmEnv(this.getProxy()),
             }, (error, stdout) => {
                 resolve(error || !stdout.trim() ? null : stdout.trim());
             });
@@ -846,12 +851,12 @@ export class ToolManager {
         return new Promise((resolve) => {
             const args = [
                 this.getBundledNpmCli(), 'view', spec, 'optionalDependencies', '--json',
-                ...buildNpmNetworkArgs(registry, this.getProxy()),
+                ...buildNpmNetworkArgs(registry),
             ];
             this.runFile(this.getBundledNodeExecutable(), args, {
                 timeout: NPM_VIEW_TIMEOUT_MS,
                 windowsHide: true,
-                env: buildSanitizedEnv(this.buildRuntimeEnv()),
+                env: this.buildNpmEnv(this.getProxy()),
             }, (error, stdout) => {
                 try {
                     resolve(error ? null : JSON.parse(stdout));
@@ -1030,15 +1035,13 @@ export class ToolManager {
         return new Promise((resolve) => {
             const npmExec = this.getBundledNodeExecutable();
             const proxy = this.getProxy();
-            const commandArgs = [this.getBundledNpmCli(), ...buildNpmInstallArgs(specs, registry, proxy)];
-            // The proxy URL may carry credentials; keep it out of the log.
-            const loggedArgs = commandArgs.map(arg => arg === proxy ? '<proxy>' : arg);
-            console.log(`[ToolManager] Running: ${npmExec} ${loggedArgs.join(' ')}`);
+            const commandArgs = [this.getBundledNpmCli(), ...buildNpmInstallArgs(specs, registry)];
+            console.log(`[ToolManager] Running: ${npmExec} ${commandArgs.join(' ')}`);
 
             this.runFile(npmExec, commandArgs, {
                 cwd,
                 timeout: NPM_INSTALL_TIMEOUT_MS,
-                env: buildSanitizedEnv(this.buildRuntimeEnv()),
+                env: this.buildNpmEnv(proxy),
                 windowsHide: true,
             }, (error: any, stdout: string, stderr: string) => {
                 const output = (stdout || '') + (stderr || '');

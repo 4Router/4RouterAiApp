@@ -17,7 +17,12 @@ const os = require('os');
 const path = require('path');
 
 const APPDATA = fs.mkdtempSync(path.join(os.tmpdir(), '4router-toolupdate-'));
-process.env.APPDATA = APPDATA;
+if (process.platform === 'win32') {
+    process.env.APPDATA = APPDATA;
+} else {
+    process.env.HOME = APPDATA;
+    delete process.env.XDG_CONFIG_HOME;
+}
 
 const { ToolManager } = require('../dist/main/tool-manager');
 const plan = require('../dist/main/npm-install-plan');
@@ -95,10 +100,11 @@ function writeInstalled(root, version, platform = version) {
  *             the install and npm rolls back.
  *   installed: version already installed before the update
  */
-function makeManager({ proxy, views, installs = [], installed }) {
+function makeManager({ proxy, views, installs = [], installed, userToolsPath }) {
     const root = makeBundledTools(`tools-${Math.random().toString(36).slice(2)}`);
     if (installed) writeInstalled(root, installed);
-    const manager = new ToolManager(root, makeStore({ proxy }));
+    const manager = new ToolManager(root, makeStore({ proxy }), userToolsPath);
+    const installRoot = userToolsPath || root;
     const calls = [];
     manager.runFile = (file, args, options, callback) => {
         const npmArgs = args.slice(1);
@@ -131,17 +137,17 @@ function makeManager({ proxy, views, installs = [], installed }) {
                 error = Object.assign(new Error('Command failed: npm install'), { code: 1, message: 'npm error ECONNRESET' });
             } else {
                 // Optional dependency: skipped, exit 0, new main package, no binary.
-                writeInstalled(root, version, false);
+                writeInstalled(installRoot, version, false);
                 error = null;
             }
         } else if (!error) {
             // What a real install leaves behind: the package and its platform binary.
-            writeInstalled(root, version);
+            writeInstalled(installRoot, version);
         }
         setImmediate(() => callback(error, '', error ? 'npm error' : ''));
     };
     const installCalls = () => calls.filter(c => c.command === 'install');
-    return { manager, calls, installCalls };
+    return { manager, calls, installCalls, root };
 }
 
 const probe = (registry, version, elapsedMs) => ({ registry, version, elapsedMs });
@@ -171,10 +177,12 @@ async function main() {
     check('stalled requests given up on well before npm\'s 5-minute default',
         Number(argAfter(bare, '--fetch-timeout')) <= 2 * 60 * 1000, argAfter(bare, '--fetch-timeout'));
     check('audit/fund round-trips skipped', bare.includes('--no-audit') && bare.includes('--no-fund'));
-    const proxied = plan.buildNpmInstallArgs([`${PKG}@2.1.200`], MIRROR, ` ${PROXY} `);
-    check('--proxy passed (trimmed)', argAfter(proxied, '--proxy') === PROXY, proxied.join(' '));
-    check('--https-proxy passed', argAfter(proxied, '--https-proxy') === PROXY);
-    check('blank proxy ignored', !plan.buildNpmNetworkArgs(OFFICIAL, '  ').includes('--proxy'));
+    const proxiedEnv = plan.buildNpmProxyEnv(` ${PROXY} `);
+    check('proxy passed via npm_config_proxy (trimmed)', proxiedEnv.npm_config_proxy === PROXY, JSON.stringify(proxiedEnv));
+    check('proxy passed via npm_config_https_proxy', proxiedEnv.npm_config_https_proxy === PROXY);
+    check('proxy passed via HTTP(S)_PROXY', proxiedEnv.HTTP_PROXY === PROXY && proxiedEnv.HTTPS_PROXY === PROXY);
+    check('proxy never placed on argv', !bare.includes('--proxy') && !bare.includes('--https-proxy'));
+    check('blank proxy produces empty env', Object.keys(plan.buildNpmProxyEnv('  ')).length === 0);
 
     console.log('\n[3] Registry order (planInstall)');
     const order = (official, mirror, viaProxy) => {
@@ -232,15 +240,19 @@ async function main() {
         check('reports the installed version', result.version === '2.1.200', result.version);
         check('both registries probed', views.length === 2
             && views.some(v => v.registry === OFFICIAL) && views.some(v => v.registry === MIRROR));
-        check('probes go through the proxy', views.every(v => argAfter(v.args, '--proxy') === PROXY
-            && argAfter(v.args, '--https-proxy') === PROXY));
+        check('probes receive proxy via env (not argv)', views.every(v =>
+            v.options.env.npm_config_proxy === PROXY
+            && v.options.env.npm_config_https_proxy === PROXY
+            && !v.args.includes('--proxy') && !v.args.includes('--https-proxy')));
         check('single install', installs.length === 1, String(installs.length));
         check('platform package named explicitly at the same version',
             installs[0]?.args[2] === `${PLATFORM_FULL}@2.1.200`, installs[0]?.args.slice(0, 3).join(' '));
         check('faster mirror used first', installs[0]?.registry === MIRROR, installs[0]?.registry);
         check('pinned to the probed version', installs[0]?.args[1] === `${PKG}@2.1.200`, installs[0]?.args[1]);
-        check('install goes through the proxy', argAfter(installs[0]?.args || [], '--proxy') === PROXY
-            && argAfter(installs[0]?.args || [], '--https-proxy') === PROXY);
+        check('install receives proxy via env (not argv)',
+            installs[0]?.options.env.npm_config_proxy === PROXY
+            && installs[0]?.options.env.npm_config_https_proxy === PROXY
+            && !installs[0]?.args.includes('--proxy'));
         check('install timeout is the named constant',
             installs[0]?.options.timeout === plan.NPM_INSTALL_TIMEOUT_MS, String(installs[0]?.options.timeout));
     }
@@ -249,7 +261,8 @@ async function main() {
             views: { [OFFICIAL]: { version: '2.1.200', delayMs: 0 }, [MIRROR]: { version: '2.1.200', delayMs: 0 } },
         });
         await manager.updateTool('claude-code');
-        check('no proxy flags when no proxy is configured', calls.every(c => !c.args.includes('--proxy')));
+        check('no proxy env or flags when no proxy is configured',
+            calls.every(c => !c.args.includes('--proxy') && !c.options.env.npm_config_proxy));
     }
 
     console.log('\n[5] updateTool: fallback rules');
@@ -329,11 +342,13 @@ async function main() {
         check('read-only tool dir: told why', !result.success && /安装目录没有写入权限/.test(result.error || ''), result.error);
     }
     {
-        // Like execFile's real error: the message echoes the full command line.
+        // Even if npm echoes the proxy URL from env inside its stderr, redact it —
+        // and credentials never enter argv in the first place.
+        const credProxy = 'http://user:secret@127.0.0.1:7890';
         const failure = (registry, args) => Object.assign(
-            new Error(`Command failed: node npm-cli.js ${args.join(' ')}\nnpm error ECONNRESET`), { code: 1 });
+            new Error(`Command failed: node npm-cli.js ${args.join(' ')}\nnpm error proxy ${credProxy} ECONNRESET`), { code: 1 });
         const { manager, installCalls } = makeManager({
-            proxy: 'http://user:secret@127.0.0.1:7890',
+            proxy: credProxy,
             views: { [OFFICIAL]: { version: null, delayMs: 0 }, [MIRROR]: { version: null, delayMs: 0 } },
             installs: [failure, failure],
         });
@@ -343,6 +358,8 @@ async function main() {
             && installs[0].registry === MIRROR && installs[1].registry === OFFICIAL,
             JSON.stringify(installs.map(i => i.registry)));
         check('unpinned install uses @latest', installs[0]?.args[1] === `${PKG}@latest`);
+        check('proxy credentials never appear in argv',
+            installs.every(i => !i.args.join(' ').includes('secret')));
         check('combined error names both registries', /npmmirror/.test(result.error || '')
             && /official registry/.test(result.error || ''), result.error);
         check('proxy credentials redacted from the error', !/secret/.test(result.error || '')
@@ -432,7 +449,8 @@ async function main() {
         const info = await manager.checkUpdate('claude-code');
         check('official latest wins over a lagging mirror', info.latestVersion === '2.1.200', info.latestVersion);
         check('update offered', info.hasUpdate === true);
-        check('check probes go through the proxy', calls.every(c => argAfter(c.args, '--proxy') === PROXY));
+        check('check probes receive proxy via env (not argv)',
+            calls.every(c => c.options.env.npm_config_proxy === PROXY && !c.args.includes('--proxy')));
     }
     {
         const { manager } = makeManager({
@@ -442,6 +460,42 @@ async function main() {
         const info = await manager.checkUpdate('claude-code');
         check('no proxy: the mirror\'s version is offered (that is where it comes from)', info.latestVersion === '2.1.199',
             info.latestVersion);
+    }
+
+    console.log('\n[8] macOS userToolsPath (writable updates outside read-only bundledToolsPath)');
+    {
+        const userTools = path.join(APPDATA, `user-tools-first-${Math.random().toString(36).slice(2)}`);
+        const { manager, root, installCalls } = makeManager({
+            installed: '2.1.100',
+            userToolsPath: userTools,
+            views: { [OFFICIAL]: { version: '2.1.200', delayMs: 0 }, [MIRROR]: { version: '2.1.200', delayMs: 0 } },
+        });
+        const lockBundled = os.platform() !== 'win32' && process.getuid?.() !== 0;
+        if (lockBundled) fs.chmodSync(root, 0o555);
+        const result = await manager.updateTool('claude-code');
+        if (lockBundled) fs.chmodSync(root, 0o755);
+        check('first update succeeds into new userToolsPath even when bundledToolsPath is read-only',
+            result.success && result.version === '2.1.200', JSON.stringify(result));
+        check('npm ran inside userToolsPath, not bundledToolsPath',
+            installCalls()[0]?.options.cwd === path.join(userTools, 'claude-code'), installCalls()[0]?.options.cwd);
+    }
+    {
+        const userTools = path.join(APPDATA, `user-tools-drop-${Math.random().toString(36).slice(2)}`);
+        const { manager, installCalls } = makeManager({
+            installed: '2.1.100',
+            userToolsPath: userTools,
+            views: {
+                [OFFICIAL]: { version: '2.1.200', delayMs: 10, optional: false },
+                [MIRROR]: { version: '2.1.200', delayMs: 0, optional: false },
+            },
+            installs: [() => 'drop-platform', () => 'drop-platform'],
+        });
+        const result = await manager.updateTool('claude-code');
+        const status = manager.listTools().find(t => t.id === 'claude-code');
+        check('dropped platform package in userToolsPath fails (not masked by healthy bundled copy)',
+            !result.success && installCalls().length === 2, JSON.stringify(result));
+        check('bundled copy stays usable after failed userToolsPath update',
+            status.version === '2.1.100' && status.broken === false, JSON.stringify(status));
     }
 }
 

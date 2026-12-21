@@ -54,18 +54,31 @@ export interface InstallPlan {
 
 /**
  * Flags shared by every npm call. `--registry` overrides any user ~/.npmrc,
- * so every install behaves the same. The configured proxy goes on the
- * command line rather than through HTTP(S)_PROXY: buildSanitizedEnv only
- * passes an allow-list of variables to the child, and an explicit flag also
- * wins over whatever a user's npmrc says.
+ * so every install behaves the same. Proxy settings are NOT placed on the
+ * command line — see `buildNpmProxyEnv` so proxy credentials stay out of
+ * OS process listings (`ps` / WMI).
  */
-export function buildNpmNetworkArgs(registry: string, proxy?: string): string[] {
-    const args = ['--registry', registry];
+export function buildNpmNetworkArgs(registry: string): string[] {
+    return ['--registry', registry];
+}
+
+/**
+ * Proxy environment overrides for bundled npm calls.
+ *
+ * `npm_config_proxy` / `npm_config_https_proxy` override any user `~/.npmrc`
+ * just like `--proxy` / `--https-proxy`, while keeping credentials out of
+ * argv / process listings; `HTTP_PROXY` / `HTTPS_PROXY` cover underlying
+ * fetch helpers. Passed into `buildSanitizedEnv`'s overrides object.
+ */
+export function buildNpmProxyEnv(proxy?: string): Record<string, string> {
     const trimmed = proxy?.trim();
-    if (trimmed) {
-        args.push('--proxy', trimmed, '--https-proxy', trimmed);
-    }
-    return args;
+    if (!trimmed) return {};
+    return {
+        npm_config_proxy: trimmed,
+        npm_config_https_proxy: trimmed,
+        HTTP_PROXY: trimmed,
+        HTTPS_PROXY: trimmed,
+    };
 }
 
 /**
@@ -74,10 +87,10 @@ export function buildNpmNetworkArgs(registry: string, proxy?: string): string[] 
  * round-trips that do nothing for an embedded tool and only add waiting on a
  * slow link.
  */
-export function buildNpmInstallArgs(specs: string[], registry: string, proxy?: string): string[] {
+export function buildNpmInstallArgs(specs: string[], registry: string): string[] {
     return [
         'install', ...specs,
-        ...buildNpmNetworkArgs(registry, proxy),
+        ...buildNpmNetworkArgs(registry),
         '--fetch-retries', String(NPM_FETCH_RETRIES),
         '--fetch-timeout', String(NPM_FETCH_TIMEOUT_MS),
         '--no-audit',
