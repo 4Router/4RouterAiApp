@@ -50,6 +50,9 @@ const PAYLOAD = Buffer.concat([Buffer.from('MZ'), crypto.randomBytes(1024 * 1024
 const PAYLOAD_SHA = crypto.createHash('sha256').update(PAYLOAD).digest('hex');
 const sha = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
+/** Address of the plain-HTTP test server, for redirects that leave HTTPS. */
+let plainBase = '';
+
 /** Bytes served per path, so tests can tell a resume from a restart. */
 const served = {};
 
@@ -92,6 +95,16 @@ function handler(req, res) {
         case '/trickle': return sendRange(req, res, route, { dropAfter: 1024 });
         case '/redirect':
             res.writeHead(302, { Location: '/file' });
+            return res.end();
+        case '/redirect-api':
+            res.writeHead(302, { Location: '/api' });
+            return res.end();
+        case '/to-plain':
+            // An HTTPS source sending the client on to plain HTTP.
+            res.writeHead(302, { Location: `${plainBase}/file` });
+            return res.end();
+        case '/to-file':
+            res.writeHead(302, { Location: 'file:///etc/hosts' });
             return res.end();
         case '/html':
             res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -152,6 +165,7 @@ function makeProxy(requireAuth) {
 (async () => {
     const origin = http.createServer(handler);
     const base = `http://127.0.0.1:${await listen(origin)}`;
+    plainBase = base;
     const dl = (name) => path.join(TMP, name);
 
     console.log('\n[1] Content-Range parsing');
@@ -258,6 +272,15 @@ function makeProxy(requireAuth) {
 
     const viaHttpProxy = await rejects(getText(`${tlsBase}/api`, { proxy: 'http://127.0.0.1:1' }));
     check('代理连不上 → 报错而不是挂住', viaHttpProxy !== null);
+
+    console.log('\n[5] Redirects from a source are untrusted');
+    const toPlain = await rejects(getText(`${tlsBase}/to-plain`));
+    check('HTTPS → HTTP 的重定向被拒绝', toPlain !== null && /HTTPS/.test(toPlain.message), toPlain ? toPlain.message : '请求被跟随了');
+    check('这样的源在探测时被剔除', (await probeSource(`${tlsBase}/to-plain`, expect)) === null);
+    const toFile = await rejects(getText(`${tlsBase}/to-file`));
+    check('重定向到非 http(s) 协议被拒绝', toFile !== null && /协议/.test(toFile.message), toFile ? toFile.message : '请求被跟随了');
+    const sameScheme = await getText(`${tlsBase}/redirect-api`);
+    check('HTTPS → HTTPS 的重定向照常跟随', sameScheme.statusCode === 200 && sameScheme.body.includes('v9.9.9'));
 
     for (const s of [origin, tlsOrigin, proxy.server, authProxy.server]) s.close();
     fs.rmSync(TMP, { recursive: true, force: true });

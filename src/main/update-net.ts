@@ -110,6 +110,23 @@ async function requestOnce(url: URL, method: string, opts: NetOptions): Promise<
     });
 }
 
+/**
+ * Where a redirect may lead. Sources are third-party mirrors, so a redirect
+ * is untrusted input: it has to stay on http(s), and an HTTPS request is
+ * never sent on over plain HTTP — that would let a mirror point the app at
+ * services on this machine or the local network.
+ */
+function redirectTarget(location: string, from: URL): URL {
+    const next = new URL(location, from);
+    if (next.protocol !== 'https:' && next.protocol !== 'http:') {
+        throw new Error(`重定向到了不支持的协议（${next.protocol}）`);
+    }
+    if (from.protocol === 'https:' && next.protocol !== 'https:') {
+        throw new Error('拒绝从 HTTPS 重定向到 HTTP');
+    }
+    return next;
+}
+
 /** Request a URL, following redirects. The response body is left unread. */
 export async function openUrl(
     url: string,
@@ -121,7 +138,7 @@ export async function openUrl(
         const code = res.statusCode || 0;
         if (code >= 300 && code < 400 && res.headers.location) {
             res.resume();
-            current = new URL(res.headers.location, current);
+            current = redirectTarget(res.headers.location, current);
             continue;
         }
         return { res, url: current.href };
