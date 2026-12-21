@@ -276,7 +276,11 @@ try {
     $mirrorUrl = "https://sourceforge.net/projects/git-for-windows.mirror/files/$($release.tag_name)/$($asset.name)/download"
     Invoke-WebRequest -Headers $headers -Uri $mirrorUrl -OutFile '${zipPath.replace(/'/g, "''")}'
 }
-Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${MINGIT_DIR.replace(/'/g, "''")}' -Force
+# Not Expand-Archive: started from a pwsh parent (the Actions default shell),
+# Windows PowerShell inherits PSModulePath and loads PowerShell 7's Archive
+# module, which calls an ExtractToDirectory overload .NET Framework lacks.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::ExtractToDirectory('${zipPath.replace(/'/g, "''")}', '${MINGIT_DIR.replace(/'/g, "''")}')
 Remove-Item '${zipPath.replace(/'/g, "''")}' -Force
 Set-Content -Path '${join(MINGIT_DIR, 'release.json').replace(/'/g, "''")}' -Value ($release | ConvertTo-Json -Depth 4)
 `;
