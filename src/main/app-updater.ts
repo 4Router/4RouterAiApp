@@ -1,12 +1,12 @@
 import { app, shell, BrowserWindow } from 'electron';
-import * as https from 'https';
-import * as http from 'http';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { ConfigStore } from './config-store';
 import { isNewerVersion } from './version-compare';
 import { diffRemoteConfig, pendingChanges, resolveChanges, type ConfigChange, type RecommendableSettings } from './remote-config';
+import { assetFileName, pickInstallerAsset, verifyDownloadedAsset, InstallTarget, ReleaseAsset } from './update-integrity';
+import { downloadResumable, getText, NetOptions, probeSource, rankProbes } from './update-net';
 
 const GITHUB_API_URL = 'https://api.github.com/repos/4Router/4RouterAiApp/releases/latest';
 const REMOTE_CONFIG_URL = 'https://raw.githubusercontent.com/4Router/4RouterAiApp/main/remote-config.json';
@@ -69,124 +69,11 @@ export interface DownloadResult {
 }
 
 
-/**
- * Helper: make an HTTPS GET request and return the response body as a string.
- * Supports optional HTTP(S) proxy.
- */
-function httpsGet(url: string, proxy?: string): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> {
-    return new Promise((resolve, reject) => {
-        const parsedUrl = new URL(url);
-        const options: https.RequestOptions = {
-            hostname: parsedUrl.hostname,
-            port: parsedUrl.port || 443,
-            path: parsedUrl.pathname + parsedUrl.search,
-            method: 'GET',
-            headers: {
-                'User-Agent': `4RouterAi/${app.getVersion()}`,
-                'Accept': 'application/vnd.github.v3+json',
-            },
-            timeout: 15000,
-        };
-
-        // Use proxy if configured
-        if (proxy) {
-            try {
-                const proxyUrl = new URL(proxy);
-                options.hostname = proxyUrl.hostname;
-                options.port = parseInt(proxyUrl.port) || (proxyUrl.protocol === 'https:' ? 443 : 80);
-                options.path = url; // Full URL as path for proxy
-                (options.headers as Record<string, string>)['Host'] = parsedUrl.hostname;
-            } catch { /* ignore invalid proxy */ }
-        }
-
-        const req = https.request(options, (res) => {
-            let body = '';
-            res.on('data', (chunk: Buffer) => { body += chunk.toString(); });
-            res.on('end', () => {
-                resolve({ statusCode: res.statusCode || 0, headers: res.headers, body });
-            });
-        });
-
-        req.on('error', reject);
-        req.on('timeout', () => { req.destroy(); reject(new Error('Request timed out')); });
-        req.end();
-    });
-}
-
-/**
- * Helper: speed-test a single proxy mirror with a HEAD request.
- * Returns the response time in ms, or Infinity on failure.
- */
-function testMirrorSpeed(mirrorBaseUrl: string, downloadUrl: string, timeoutMs: number = 5000): Promise<{ name: string; url: string; timeMs: number }> {
-    return new Promise((resolve) => {
-        const proxiedUrl = mirrorBaseUrl + downloadUrl;
-        const parsedUrl = new URL(proxiedUrl);
-        const isHttps = parsedUrl.protocol === 'https:';
-        const lib = isHttps ? https : http;
-
-        const start = Date.now();
-        const options: http.RequestOptions = {
-            hostname: parsedUrl.hostname,
-            port: parsedUrl.port || (isHttps ? 443 : 80),
-            path: parsedUrl.pathname + parsedUrl.search,
-            method: 'HEAD',
-            headers: { 'User-Agent': `4RouterAi/${app.getVersion()}` },
-            timeout: timeoutMs,
-        };
-
-        const req = lib.request(options, (res) => {
-            const timeMs = Date.now() - start;
-            // Accept 2xx and 3xx as success
-            const code = res.statusCode || 0;
-            if (code >= 200 && code < 400) {
-                resolve({ name: mirrorBaseUrl, url: proxiedUrl, timeMs });
-            } else {
-                resolve({ name: mirrorBaseUrl, url: proxiedUrl, timeMs: Infinity });
-            }
-            res.resume(); // Consume response to free memory
-        });
-
-        req.on('error', () => {
-            resolve({ name: mirrorBaseUrl, url: proxiedUrl, timeMs: Infinity });
-        });
-        req.on('timeout', () => {
-            req.destroy();
-            resolve({ name: mirrorBaseUrl, url: proxiedUrl, timeMs: Infinity });
-        });
-        req.end();
-    });
-}
-
-/**
- * The release asset this machine should install.
- *
- * Windows: the NSIS `.exe` (a `.zip` only as a fallback, never a Mac build).
- * macOS: the `.dmg` for this CPU, named `…-mac-<arch>.dmg` by electron-builder.
- * An Intel build running under Rosetta on Apple silicon is steered to the
- * native arm64 image.
- */
-function pickReleaseAsset(assets: any[]): string {
-    const usable = assets.filter(a => a && typeof a.name === 'string' && a.browser_download_url);
-    const byName = (test: (name: string) => boolean) =>
-        usable.find(a => test(a.name.toLowerCase()))?.browser_download_url as string | undefined;
-
-    if (process.platform === 'darwin') {
-        const arch = app.runningUnderARM64Translation ? 'arm64' : process.arch;
-        return byName(n => n.endsWith(`-mac-${arch}.dmg`))
-            || byName(n => n.endsWith('.dmg') && n.includes(arch))
-            || '';
-    }
-    if (process.platform === 'win32') {
-        return byName(n => n.endsWith('.exe'))
-            || byName(n => n.endsWith('.zip') && !n.includes('mac'))
-            || '';
-    }
-    return '';
-}
-
 export class AppUpdater {
     private configStore: ConfigStore;
     private mainWindow: BrowserWindow | null = null;
+    /** Installer of the release last seen by checkForUpdate — the only thing downloadUpdate will fetch. */
+    private latestAsset: ReleaseAsset | null = null;
 
     constructor(configStore: ConfigStore) {
         this.configStore = configStore;
@@ -196,26 +83,44 @@ export class AppUpdater {
         this.mainWindow = win;
     }
 
+    /** Proxy and identification shared by every request the updater makes. */
+    private netOptions(headers: Record<string, string> = {}): NetOptions {
+        const proxy = (this.configStore.get('proxy') as string | undefined)?.trim();
+        return {
+            proxy: proxy || undefined,
+            headers: { 'User-Agent': `4RouterAi/${app.getVersion()}`, ...headers },
+        };
+    }
+
+    /**
+     * What this machine installs. An Intel build running under Rosetta on
+     * Apple silicon is steered to the native arm64 image.
+     */
+    private installTarget(): InstallTarget {
+        return {
+            platform: process.platform,
+            arch: app.runningUnderARM64Translation ? 'arm64' : process.arch,
+        };
+    }
+
     /**
      * Check the latest GitHub release for updates.
      */
     async checkForUpdate(): Promise<UpdateCheckResult> {
         const currentVersion = app.getVersion();
-        const proxy = this.configStore.get('proxy') as string | undefined;
+        const unknown = { hasUpdate: false, currentVersion, latestVersion: 'unknown', releaseNotes: '', downloadUrl: '' };
 
         try {
-            const resp = await httpsGet(GITHUB_API_URL, proxy || undefined);
+            const release = await this.fetchLatestRelease();
+            if (!release) return unknown;
 
-            if (resp.statusCode !== 200) {
-                console.error(`[AppUpdater] GitHub API returned ${resp.statusCode}`);
-                return { hasUpdate: false, currentVersion, latestVersion: 'unknown', releaseNotes: '', downloadUrl: '' };
-            }
-
-            const release = JSON.parse(resp.body);
             const latestVersion = (release.tag_name || '').replace(/^v/, '');
             const releaseNotes = release.body || '';
 
-            const downloadUrl = pickReleaseAsset(Array.isArray(release.assets) ? release.assets : []);
+            // The installer for this machine, remembering its published digest
+            // so the download can be verified no matter which mirror serves it.
+            this.latestAsset = pickInstallerAsset(release.assets, this.installTarget());
+            const downloadUrl = this.latestAsset?.url || '';
 
             // Only a strictly newer release counts. Comparing for inequality
             // used to flag a *downgrade* as an update whenever the local build
@@ -227,61 +132,113 @@ export class AppUpdater {
             return { hasUpdate, currentVersion, latestVersion, releaseNotes, downloadUrl };
         } catch (err) {
             console.error('[AppUpdater] Failed to check for update:', err);
-            return { hasUpdate: false, currentVersion, latestVersion: 'unknown', releaseNotes: '', downloadUrl: '' };
+            return unknown;
         }
     }
 
     /**
-     * Speed-test all proxy mirrors and return the fastest one.
+     * The latest release, straight from api.github.com (through the configured
+     * proxy when there is one). Deliberately no mirror fallback: the digest in
+     * this reply is what the downloaded installer is checked against, so it
+     * has to come from GitHub itself over TLS. A mirror able to supply the
+     * release description could supply a forged digest together with the
+     * matching forged installer.
      */
-    async findFastestProxy(downloadUrl: string): Promise<string> {
-        console.log(`[AppUpdater] Speed testing ${PROXY_MIRRORS.length} proxy mirrors...`);
+    private async fetchLatestRelease(): Promise<any | null> {
+        const resp = await getText(GITHUB_API_URL, {
+            ...this.netOptions({ 'Accept': 'application/vnd.github.v3+json' }),
+            idleTimeoutMs: 15000,
+        });
+        if (resp.statusCode !== 200) {
+            console.error(`[AppUpdater] GitHub API returned ${resp.statusCode}`);
+            return null;
+        }
+        return JSON.parse(resp.body);
+    }
+
+    /**
+     * Probe every source with a small ranged GET and return the usable ones,
+     * resumable first and fastest first. Falls back to all of them, unranked,
+     * when none answers in time — the download itself is verified anyway.
+     */
+    private async rankSources(asset: ReleaseAsset): Promise<string[]> {
+        const candidates = [asset.url, ...PROXY_MIRRORS.map(([_name, baseUrl]) => baseUrl + asset.url)];
+        console.log(`[AppUpdater] Probing ${candidates.length} download sources...`);
 
         this.sendProgress(-1, '正在测速选择最快的下载节点...');
 
-        const results = await Promise.all(
-            PROXY_MIRRORS.map(([_name, baseUrl]) => testMirrorSpeed(baseUrl, downloadUrl))
-        );
+        const magic = asset.name.endsWith('.exe') ? Buffer.from('MZ') : undefined;
+        const opts = { ...this.netOptions(), idleTimeoutMs: 8000 };
+        const ranked = rankProbes(await Promise.all(
+            candidates.map(url => probeSource(url, { size: asset.size, magic }, opts))
+        ));
 
-        // Sort by response time
-        results.sort((a, b) => a.timeMs - b.timeMs);
-
-        const best = results[0];
-        if (best && best.timeMs !== Infinity) {
-            console.log(`[AppUpdater] Fastest mirror: ${best.name} (${best.timeMs}ms)`);
-            return best.url;
+        if (ranked.length === 0) {
+            console.log('[AppUpdater] No source passed the probe; trying all of them');
+            return candidates;
         }
-
-        // Fallback: try direct download URL
-        console.log('[AppUpdater] No proxy mirrors responded, falling back to direct URL');
-        return downloadUrl;
+        console.log(`[AppUpdater] ${ranked.length} usable source(s), fastest: ${ranked[0]}`);
+        // Keep the rest as a last resort: a probe can time out on a source
+        // that would still have worked.
+        return [...ranked, ...candidates.filter(url => !ranked.includes(url))];
     }
 
     /**
-     * Download update installer via the fastest proxy mirror.
+     * Download the update installer, verify it against the digest GitHub
+     * published for the asset, and only then launch it.
+     *
+     * The transfer resumes across dropped connections and across sources, and
+     * a partial file left by an earlier attempt is picked up again. Mirrors
+     * are third-party proxies, so the result is never trusted on its own: if
+     * the assembled file fails verification, each source is retried alone so
+     * a bad one can't spoil the rest. A release without a published digest
+     * skips the mirrors entirely and is fetched from GitHub directly.
      */
     async downloadUpdate(downloadUrl: string): Promise<DownloadResult> {
-        try {
-            // Step 1: Find fastest proxy
-            const finalUrl = await this.findFastestProxy(downloadUrl);
-            console.log(`[AppUpdater] Downloading from: ${finalUrl}`);
+        const asset = this.latestAsset;
+        if (!asset || asset.url !== downloadUrl) {
+            return { success: false, error: '更新信息已过期，请重新检查更新' };
+        }
 
-            // Step 2: Download the file
-            const fileName = decodeURIComponent(path.basename(new URL(downloadUrl).pathname))
+        try {
+            const fileName = assetFileName(asset.url)
                 || (process.platform === 'darwin' ? '4RouterAi.dmg' : '4RouterAi-Setup.exe');
             const filePath = path.join(os.tmpdir(), fileName);
+            const partPath = `${filePath}.part`;
 
+            // Already downloaded by an earlier attempt? Only worth trusting
+            // with a digest to check it against.
+            if (asset.sha256 && fs.existsSync(filePath)) {
+                try {
+                    await verifyDownloadedAsset(filePath, asset);
+                    return this.launchInstaller(filePath);
+                } catch {
+                    fs.rmSync(filePath, { force: true });
+                }
+            }
+
+            // Step 1: Pick download sources
+            if (!asset.sha256) {
+                console.warn('[AppUpdater] Release asset has no published digest; downloading from GitHub directly');
+            }
+            const sources = asset.sha256 ? await this.rankSources(asset) : [asset.url];
+
+            // Step 2: Download (resuming wherever possible) and verify
             this.sendProgress(0, `正在下载 ${fileName}...`);
+            if (await this.downloadAndVerify(sources, partPath, asset)) {
+                fs.renameSync(partPath, filePath);
+                return this.launchInstaller(filePath);
+            }
 
-            await this.downloadFile(finalUrl, filePath);
-
-            this.sendProgress(100, '下载完成！');
-
-            // Step 3: Open the downloaded file — runs the installer on Windows,
-            // mounts the disk image (drag-to-Applications window) on macOS.
-            shell.openPath(filePath);
-
-            return { success: true, filePath };
+            console.warn('[AppUpdater] Assembled download failed verification; retrying each source alone');
+            for (const source of sources) {
+                this.sendProgress(0, '校验未通过，正在更换下载源...');
+                if (await this.downloadAndVerify([source], partPath, asset)) {
+                    fs.renameSync(partPath, filePath);
+                    return this.launchInstaller(filePath);
+                }
+            }
+            throw new Error('所有下载源的安装包都未通过校验');
         } catch (err: any) {
             console.error('[AppUpdater] Download failed:', err);
             return { success: false, error: err.message || String(err) };
@@ -289,82 +246,45 @@ export class AppUpdater {
     }
 
     /**
-     * Download a file with progress reporting. Follows redirects.
+     * Resumable download into `partPath`, then size + SHA-256 check. Resolves
+     * false (and discards the file) when the bytes are wrong; rejects when no
+     * source could deliver the whole file.
      */
-    private downloadFile(url: string, destPath: string, redirectCount: number = 0): Promise<void> {
-        if (redirectCount > 5) {
-            return Promise.reject(new Error('Too many redirects'));
-        }
-
-        return new Promise((resolve, reject) => {
-            const parsedUrl = new URL(url);
-            const isHttps = parsedUrl.protocol === 'https:';
-            const lib = isHttps ? https : http;
-
-            const options: http.RequestOptions = {
-                hostname: parsedUrl.hostname,
-                port: parsedUrl.port || (isHttps ? 443 : 80),
-                path: parsedUrl.pathname + parsedUrl.search,
-                method: 'GET',
-                headers: { 'User-Agent': `4RouterAi/${app.getVersion()}` },
-                timeout: 60000,
-            };
-
-            const req = lib.request(options, (res) => {
-                // Follow redirects
-                if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                    res.resume();
-                    this.downloadFile(res.headers.location, destPath, redirectCount + 1)
-                        .then(resolve)
-                        .catch(reject);
-                    return;
+    private async downloadAndVerify(sources: string[], partPath: string, asset: ReleaseAsset): Promise<boolean> {
+        let lastPercent = -1;
+        await downloadResumable(sources, partPath, {
+            ...this.netOptions(),
+            expectedSize: asset.size,
+            onProgress: (received, total) => {
+                if (total <= 0) return;
+                const percent = Math.floor((received / total) * 100);
+                if (percent !== lastPercent) {
+                    lastPercent = percent;
+                    this.sendProgress(percent);
                 }
-
-                if (!res.statusCode || res.statusCode >= 400) {
-                    res.resume();
-                    reject(new Error(`HTTP ${res.statusCode}`));
-                    return;
-                }
-
-                const totalBytes = parseInt(res.headers['content-length'] || '0', 10);
-                let downloadedBytes = 0;
-                let lastProgressPercent = 0;
-
-                const file = fs.createWriteStream(destPath);
-                res.pipe(file);
-
-                res.on('data', (chunk: Buffer) => {
-                    downloadedBytes += chunk.length;
-                    if (totalBytes > 0) {
-                        const percent = Math.round((downloadedBytes / totalBytes) * 100);
-                        if (percent !== lastProgressPercent) {
-                            lastProgressPercent = percent;
-                            this.sendProgress(percent);
-                        }
-                    }
-                });
-
-                file.on('finish', () => {
-                    file.close();
-                    resolve();
-                });
-
-                file.on('error', (err) => {
-                    fs.unlink(destPath, () => { /* ignore */ });
-                    reject(err);
-                });
-            });
-
-            req.on('error', (err) => {
-                fs.unlink(destPath, () => { /* ignore */ });
-                reject(err);
-            });
-            req.on('timeout', () => {
-                req.destroy();
-                reject(new Error('Download timed out'));
-            });
-            req.end();
+            },
+            onRetry: (offset, err) => {
+                console.warn(`[AppUpdater] Transfer interrupted at ${offset} bytes:`, err);
+                this.sendProgress(lastPercent, `网络中断，正在续传（已下载 ${Math.max(lastPercent, 0)}%）...`);
+            },
         });
+
+        this.sendProgress(100, '正在校验安装包...');
+        try {
+            await verifyDownloadedAsset(partPath, asset);
+            return true;
+        } catch (err) {
+            console.error('[AppUpdater] Verification failed:', err);
+            fs.rmSync(partPath, { force: true });
+            return false;
+        }
+    }
+
+    /** Opens the verified file: runs the installer on Windows, mounts the disk image on macOS. */
+    private launchInstaller(filePath: string): DownloadResult {
+        this.sendProgress(100, '下载完成！');
+        shell.openPath(filePath);
+        return { success: true, filePath };
     }
 
     private sendProgress(percent: number, message?: string) {
@@ -383,26 +303,31 @@ export class AppUpdater {
         try {
             // Race all proxy mirrors + direct URL to get the fastest response
             const configUrl = REMOTE_CONFIG_URL;
+            const opts = { ...this.netOptions(), idleTimeoutMs: 15000 };
             const fetchAttempts = [
                 // Direct fetch
-                httpsGet(configUrl).catch(() => null),
+                getText(configUrl, opts).catch(() => null),
                 // Through mirrors
                 ...PROXY_MIRRORS.map(([_name, baseUrl]) =>
-                    httpsGet(baseUrl + configUrl).catch(() => null)
+                    getText(baseUrl + configUrl, opts).catch(() => null)
                 ),
             ];
 
-            // Use Promise.any to get the first successful response
-            const resp = await Promise.any(
+            // Use Promise.any to get the first successful response. Parse
+            // inside the race: some mirrors answer 200 with an HTML page, and
+            // winning with one of those would sink the whole check.
+            const remoteConfig = await Promise.any(
                 fetchAttempts.map(async (attempt) => {
                     const r = await attempt;
-                    if (r && r.statusCode === 200 && r.body) return r;
+                    if (r && r.statusCode === 200 && r.body) {
+                        const parsed = JSON.parse(r.body);
+                        if (parsed && typeof parsed === 'object') return parsed;
+                    }
                     throw new Error('not ok');
                 })
             );
 
             console.log('[AppUpdater] Remote config fetched successfully');
-            const remoteConfig = JSON.parse(resp.body);
             const all = diffRemoteConfig(remoteConfig, this.recommendableSettings());
             const changes = pendingChanges(all, this.configStore.get('remoteConfigDeclined') || {});
             if (changes.length < all.length) {
