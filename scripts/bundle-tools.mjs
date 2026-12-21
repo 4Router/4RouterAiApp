@@ -267,7 +267,12 @@ function bundleMinGit() {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $headers = @{ 'User-Agent' = '4RouterAi-Bundler' }
-$release = Invoke-RestMethod -Headers $headers -Uri 'https://api.github.com/repos/git-for-windows/git/releases/latest'
+# Anonymous API calls share a 60/hour limit per IP, which CI runners exhaust.
+# The token goes on the API call only: the asset download redirects to blob
+# storage, which rejects requests carrying a second Authorization scheme.
+$apiHeaders = $headers.Clone()
+if ($env:GITHUB_TOKEN) { $apiHeaders['Authorization'] = "Bearer $env:GITHUB_TOKEN" }
+$release = Invoke-RestMethod -Headers $apiHeaders -Uri 'https://api.github.com/repos/git-for-windows/git/releases/latest'
 $asset = $release.assets | Where-Object { $_.name -match '${assetPattern}' } | Select-Object -First 1
 if (-not $asset) { throw 'MinGit asset not found for current architecture' }
 try {

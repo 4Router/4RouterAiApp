@@ -67,8 +67,11 @@ jobs:
       - name: Build Vite (renderer)
         run: npx vite build
 
+      # The token lifts the GitHub API rate limit for the MinGit release lookup.
       - name: Bundle Node.js runtime and CLI tools
         run: node scripts/bundle-tools.mjs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Cache electron-builder binaries
         uses: actions/cache@v4
