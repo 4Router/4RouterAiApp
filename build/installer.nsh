@@ -5,6 +5,19 @@
 ; Program Files every tool update fails with EPERM. %LOCALAPPDATA%\Programs is
 ; owned by the user. A machine-wide install is still possible with /allusers.
 
+; electron-builder 25's setInstallModePerUser copies the per-user Programs path
+; with a fixed 8192-character read from the Shell's much shorter string, which
+; can run into unmapped memory and crash the installer at startup (fixed in
+; electron-builder #9769, app-builder-lib 26.12.0). The hooks below run it at
+; startup even when an older machine-wide install exists, so swap in that fix.
+; customWelcomePage is the only hook between multiUser.nsh, which defines the
+; macro, and the install-mode page that uses it; it adds no page. Drop this
+; (and multiUserFix.nsh) once electron-builder ships the fix.
+!macro customWelcomePage
+  !macroundef setInstallModePerUser
+  !include "multiUserFix.nsh"
+!macroend
+
 ; Skip the "only me / all users" page and take "only me".
 !macro customInstallMode
   !ifndef BUILD_UNINSTALLER
@@ -44,7 +57,9 @@
       ClearErrors
       ReadRegStr $R2 HKLM "${INSTALL_REGISTRY_KEY}" InstallLocation
       ${If} $R2 != ""
-        MessageBox MB_OK|MB_ICONINFORMATION "旧版没有卸载，可以稍后在「设置 → 应用」里手动卸载（名称同为 4RouterAi，安装位置是 $R0）。" /SD IDOK
+        ; Not Settings > Apps: without --updated the old uninstaller also
+        ; deletes %APPDATA%\4RouterAi, which the new copy uses too.
+        MessageBox MB_OK|MB_ICONINFORMATION "旧版没有卸载，仍在 $R0。下次运行 4RouterAi 安装程序（包括应用内更新）时会再次询问。$\r$\n$\r$\n请不要在「设置 → 应用」里卸载旧版：那样会同时删除设置和登录信息。" /SD IDOK
       ${EndIf}
     ${EndIf}
   ${EndIf}
