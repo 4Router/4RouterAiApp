@@ -30,6 +30,15 @@ export function parseSha256Digest(digest: unknown): string | null {
     return match ? match[1].toLowerCase() : null;
 }
 
+/**
+ * True for a github.com release download. Mirrors are addressed as
+ * <mirror>/<this URL> and a release without a digest is fetched from it
+ * directly, so no other address in a release description is ever downloaded.
+ */
+export function isGithubReleaseUrl(url: string): boolean {
+    return /^https:\/\/github\.com\/[^/?#]+\/[^/?#]+\/releases\/download\/[^?#]+$/.test(url);
+}
+
 /** The machine an installer is picked for. */
 export interface InstallTarget {
     /** `process.platform` of the running app. */
@@ -48,7 +57,8 @@ export interface InstallTarget {
 export function pickInstallerAsset(assets: unknown, target: InstallTarget): ReleaseAsset | null {
     if (!Array.isArray(assets)) return null;
     const usable = assets.filter((a: any) =>
-        a && typeof a.name === 'string' && typeof a.browser_download_url === 'string' && a.browser_download_url);
+        a && typeof a.name === 'string' && typeof a.browser_download_url === 'string'
+        && isGithubReleaseUrl(a.browser_download_url));
     const byName = (test: (name: string) => boolean) => usable.find((a: any) => test(a.name.toLowerCase()));
 
     let asset: any;
@@ -66,38 +76,6 @@ export function pickInstallerAsset(assets: unknown, target: InstallTarget): Rele
         size: typeof asset.size === 'number' ? asset.size : 0,
         sha256: parseSha256Digest(asset.digest),
     };
-}
-
-/**
- * Pick the release that at least `minAgree` independent sources describe
- * identically (same tag, installer URL, size and digest).
- *
- * Used when api.github.com itself is unreachable and the release JSON can
- * only be had through third-party mirrors. A single mirror could hand out a
- * forged digest together with a matching forged installer; requiring several
- * to agree means one compromised operator is not enough. Releases without a
- * digest, or whose installer isn't under `urlPrefix`, never count.
- */
-export function agreeOnRelease(
-    releases: unknown[],
-    minAgree: number,
-    urlPrefix: string,
-    target: InstallTarget,
-): any | null {
-    const tally = new Map<string, { release: any; count: number }>();
-    for (const release of releases as any[]) {
-        const asset = pickInstallerAsset(release?.assets, target);
-        if (!asset?.sha256 || !asset.url.startsWith(urlPrefix) || typeof release.tag_name !== 'string') continue;
-        const key = [release.tag_name, asset.url, asset.size, asset.sha256].join('\n');
-        const entry = tally.get(key);
-        if (entry) entry.count++;
-        else tally.set(key, { release, count: 1 });
-    }
-    let best: { release: any; count: number } | null = null;
-    for (const entry of tally.values()) {
-        if (entry.count >= minAgree && (!best || entry.count > best.count)) best = entry;
-    }
-    return best?.release ?? null;
 }
 
 /** Stream a file through SHA-256 and return the lower-case hex digest. */

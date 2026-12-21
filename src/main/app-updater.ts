@@ -5,7 +5,7 @@ import * as os from 'os';
 import { ConfigStore } from './config-store';
 import { isNewerVersion } from './version-compare';
 import { diffRemoteConfig, pendingChanges, resolveChanges, type ConfigChange, type RecommendableSettings } from './remote-config';
-import { agreeOnRelease, pickInstallerAsset, verifyDownloadedAsset, InstallTarget, ReleaseAsset } from './update-integrity';
+import { pickInstallerAsset, verifyDownloadedAsset, InstallTarget, ReleaseAsset } from './update-integrity';
 import { downloadResumable, getText, NetOptions, probeSource, rankProbes } from './update-net';
 
 const GITHUB_API_URL = 'https://api.github.com/repos/4Router/4RouterAiApp/releases/latest';
@@ -68,11 +68,6 @@ export interface DownloadResult {
     error?: string;
 }
 
-
-const RELEASE_URL_PREFIX = 'https://github.com/4Router/4RouterAiApp/releases/download/';
-
-/** Mirrors that must report the same release before their word is taken. */
-const MIRROR_QUORUM = 2;
 
 export class AppUpdater {
     private configStore: ConfigStore;
@@ -142,35 +137,23 @@ export class AppUpdater {
     }
 
     /**
-     * The latest release, from api.github.com directly (or via the configured
-     * proxy) when it answers. When it doesn't — unreachable, or rate-limited
-     * behind a shared NAT — ask the mirrors, but only accept a release that
-     * MIRROR_QUORUM of them describe identically: one mirror alone could hand
-     * out a forged digest together with the matching forged installer.
+     * The latest release, straight from api.github.com (through the configured
+     * proxy when there is one). Deliberately no mirror fallback: the digest in
+     * this reply is what the downloaded installer is checked against, so it
+     * has to come from GitHub itself over TLS. A mirror able to supply the
+     * release description could supply a forged digest together with the
+     * matching forged installer.
      */
     private async fetchLatestRelease(): Promise<any | null> {
-        const opts = this.netOptions({ 'Accept': 'application/vnd.github.v3+json' });
-
-        try {
-            const resp = await getText(GITHUB_API_URL, { ...opts, idleTimeoutMs: 15000 });
-            if (resp.statusCode === 200) return JSON.parse(resp.body);
-            console.warn(`[AppUpdater] GitHub API returned ${resp.statusCode}, asking mirrors`);
-        } catch (err) {
-            console.warn('[AppUpdater] GitHub API unreachable, asking mirrors:', err);
+        const resp = await getText(GITHUB_API_URL, {
+            ...this.netOptions({ 'Accept': 'application/vnd.github.v3+json' }),
+            idleTimeoutMs: 15000,
+        });
+        if (resp.statusCode !== 200) {
+            console.error(`[AppUpdater] GitHub API returned ${resp.statusCode}`);
+            return null;
         }
-
-        const replies = await Promise.all(PROXY_MIRRORS.map(async ([_name, baseUrl]) => {
-            try {
-                const resp = await getText(baseUrl + GITHUB_API_URL, { ...opts, idleTimeoutMs: 10000 });
-                return resp.statusCode === 200 ? JSON.parse(resp.body) : null;
-            } catch {
-                return null;
-            }
-        }));
-        const answered = replies.filter(Boolean);
-        const release = agreeOnRelease(answered, MIRROR_QUORUM, RELEASE_URL_PREFIX, this.installTarget());
-        console.log(`[AppUpdater] ${answered.length} mirror(s) returned release info; quorum ${release ? 'reached' : 'not reached'}`);
-        return release;
+        return JSON.parse(resp.body);
     }
 
     /**

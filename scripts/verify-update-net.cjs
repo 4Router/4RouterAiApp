@@ -20,7 +20,6 @@ const {
     probeSource,
     rankProbes,
 } = require('../dist/main/update-net');
-const { agreeOnRelease } = require('../dist/main/update-integrity');
 const { WebCertStore } = require('../dist/main/web-cert');
 
 let passed = 0;
@@ -259,23 +258,6 @@ function makeProxy(requireAuth) {
 
     const viaHttpProxy = await rejects(getText(`${tlsBase}/api`, { proxy: 'http://127.0.0.1:1' }));
     check('代理连不上 → 报错而不是挂住', viaHttpProxy !== null);
-
-    console.log('\n[5] Release info from mirrors needs a quorum');
-    const PREFIX = 'https://github.com/4Router/4RouterAiApp/releases/download/';
-    const WIN = { platform: 'win32', arch: 'x64' };
-    const rel = (tag, digest, url = `${PREFIX}${tag}/setup.exe`) => ({
-        tag_name: tag,
-        assets: [{ name: 'setup.exe', browser_download_url: url, size: 10, digest: `sha256:${digest}` }],
-    });
-    const A = 'a'.repeat(64);
-    const B = 'b'.repeat(64);
-    check('两个镜像一致 → 采信', agreeOnRelease([rel('v2', A), rel('v2', A)], 2, PREFIX, WIN)?.tag_name === 'v2');
-    check('只有一个镜像 → 不采信', agreeOnRelease([rel('v2', A)], 2, PREFIX, WIN) === null);
-    check('digest 不一致 → 不采信', agreeOnRelease([rel('v2', A), rel('v2', B)], 2, PREFIX, WIN) === null);
-    check('多数一致胜出', agreeOnRelease([rel('v2', B), rel('v2', A), rel('v2', A)], 2, PREFIX, WIN)?.assets[0].digest === `sha256:${A}`);
-    check('安装包不在本仓库 release 下 → 不计票',
-        agreeOnRelease([rel('v2', A, 'https://evil.example/x.exe'), rel('v2', A, 'https://evil.example/x.exe')], 2, PREFIX, WIN) === null);
-    check('HTML/垃圾回复不计票', agreeOnRelease([null, 'x', {}, rel('v2', A), rel('v2', A)], 2, PREFIX, WIN) !== null);
 
     for (const s of [origin, tlsOrigin, proxy.server, authProxy.server]) s.close();
     fs.rmSync(TMP, { recursive: true, force: true });

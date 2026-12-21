@@ -10,6 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const {
+    isGithubReleaseUrl,
     parseSha256Digest,
     pickInstallerAsset,
     verifyDownloadedAsset,
@@ -81,6 +82,15 @@ async function rejects(promise) {
     check('Mac 上没有本机架构的 .dmg 时不拿别的安装包充数',
         pickInstallerAsset([...assets, dmg('x64')], { platform: 'darwin', arch: 'arm64' }) === null);
     check('其他平台没有安装包', pick('linux', 'x64') === undefined);
+
+    // Whatever the release description says, only GitHub's own download
+    // addresses are fetched (directly, or through a mirror in front of them).
+    const elsewhere = (url) => pickInstallerAsset([{ ...assets[1], browser_download_url: url }], WIN);
+    check('不在 github.com 上的安装包不选', elsewhere('https://evil.example/x/y/releases/download/v1/s.exe') === null);
+    check('仿冒域名不选', elsewhere('https://github.com.evil.example/x/y/releases/download/v1/s.exe') === null);
+    check('明文 http 的安装包不选', elsewhere('http://github.com/x/y/releases/download/v1/s.exe') === null);
+    check('github.com 上非 release 下载的地址不选', elsewhere('https://github.com/x/y/raw/main/s.exe') === null);
+    check('isGithubReleaseUrl 认可正常的 release 地址', isGithubReleaseUrl(assets[1].browser_download_url));
 
     console.log('\n[3] Download verification');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), '4router-update-'));
