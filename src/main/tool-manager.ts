@@ -39,11 +39,91 @@ const CHINA_MIRROR_REGISTRY = 'https://registry.npmmirror.com/';
 const CODEX_NO_DAEMON_MIN_VERSION = '0.156.0';
 
 /**
- * Extract user-managed sections from an existing Codex config.toml,
+ * Root for the embedded tools' isolated config homes (claude-home, codex-home).
+ * Matches Electron's own `appData` location on each platform, so on Windows it
+ * stays %APPDATA%\4RouterAi exactly as before.
+ */
+export function getAppDataRoot(): string {
+    switch (os.platform()) {
+        case 'win32':
+            return path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), '4RouterAi');
+        case 'darwin':
+            return path.join(os.homedir(), 'Library', 'Application Support', '4RouterAi');
+        default:
+            return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), '4RouterAi');
+    }
+}
+
+/** Where a user's own `npm i -g` / installer puts CLI shims on POSIX systems. */
+function posixGlobalBinDirs(): string[] {
+    return [
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+        path.join(os.homedir(), '.local', 'bin'),
+        path.join(os.homedir(), '.npm-global', 'bin'),
+    ];
+}
+
+/** Quote a value as a TOML basic string (JSON escapes are valid TOML, bar DEL). */
+function tomlString(value: string): string {
+    return JSON.stringify(value).replace(/\x7f/g, '\\u007f');
+}
+
+interface TomlScanState {
+    /** Delimiter of the multi-line string still open at the end of the line. */
+    multiline: '"""' | "'''" | null;
+    /** Unclosed '[' outside strings — > 0 means a multi-line array continues. */
+    depth: number;
+}
+
+/**
+ * Advance a rough TOML lexer over one line, just far enough to tell whether
+ * the next line still belongs to a multi-line string or array value.
+ */
+function scanTomlLine(line: string, state: TomlScanState): TomlScanState {
+    let { multiline, depth } = state;
+    let i = 0;
+    while (i < line.length) {
+        if (multiline) {
+            const end = line.indexOf(multiline, i);
+            if (end < 0) break;
+            i = end + 3;
+            multiline = null;
+            continue;
+        }
+        const ch = line[i];
+        if (ch === '#') break;
+        if (line.startsWith('"""', i) || line.startsWith("'''", i)) {
+            multiline = line.slice(i, i + 3) as '"""' | "'''";
+            i += 3;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            // Single-line string: skip to its closing quote.
+            i++;
+            while (i < line.length && line[i] !== ch) {
+                i += ch === '"' && line[i] === '\\' ? 2 : 1;
+            }
+            i++;
+            continue;
+        }
+        if (ch === '[') depth++;
+        else if (ch === ']') depth = Math.max(0, depth - 1);
+        i++;
+    }
+    return { multiline, depth };
+}
+
+/**
+ * Extract user-managed settings from an existing Codex config.toml,
  * filtering out host-controlled keys and sections that 4RouterAi
  * regenerates on every launch.
+ *
+ * Root-level keys and sections come back separately: the caller has to put
+ * the root keys before its own section headers, or TOML would file them under
+ * whichever table happens to precede them.
  */
-function preserveUserConfig(existing: string): string {
+function preserveUserConfig(existing: string): { root: string; sections: string } {
     // Section headers that the host app fully controls (regenerated each launch).
     const hostSections = new Set([
         '[model_providers.4routerai]',
@@ -63,17 +143,25 @@ function preserveUserConfig(existing: string): string {
     ]);
 
     const lines = existing.split('\n');
-    const preserved: string[] = [];
+    const root: string[] = [];
+    const sections: string[] = [];
+    let atRoot = true;
     let inHostSection = false;
+    let scan: TomlScanState = { multiline: null, depth: 0 };
 
     for (const line of lines) {
         const trimmed = line.trim();
+        // A line inside a multi-line string or array belongs to the value
+        // above it, even if it happens to start with '['.
+        const continuation = scan.multiline !== null || scan.depth > 0;
+        scan = scanTomlLine(line, scan);
 
         // Detect section headers — e.g. [windows], [projects.'...'], [notice]
-        if (/^\[.+\]/.test(trimmed)) {
+        if (!continuation && /^\[.+\]/.test(trimmed)) {
+            atRoot = false;
             inHostSection = hostSections.has(trimmed);
             if (!inHostSection) {
-                preserved.push(line);
+                sections.push(line);
             }
             continue;
         }
@@ -81,16 +169,19 @@ function preserveUserConfig(existing: string): string {
         // Inside a host-controlled section → skip the line
         if (inHostSection) continue;
 
-        // Root-level area → filter out host-controlled keys
-        const keyMatch = trimmed.match(/^(\w+)\s*=/);
-        if (keyMatch && hostRootKeys.has(keyMatch[1])) continue;
-
-        preserved.push(line);
+        if (atRoot) {
+            // Root-level area → filter out host-controlled keys. Only here:
+            // the same names inside e.g. [profiles.x] belong to the user.
+            const keyMatch = !continuation && trimmed.match(/^(\w+)\s*=/);
+            if (keyMatch && hostRootKeys.has(keyMatch[1])) continue;
+            root.push(line);
+        } else {
+            sections.push(line);
+        }
     }
 
-    // Trim leading/trailing blank lines and return with surrounding newlines
-    const result = preserved.join('\n').trim();
-    return result ? '\n' + result + '\n' : '';
+    // Trim leading/trailing blank lines
+    return { root: root.join('\n').trim(), sections: sections.join('\n').trim() };
 }
 
 export class ToolManager {
@@ -119,11 +210,24 @@ export class ToolManager {
         },
     ];
 
+    /**
+     * @param bundledToolsPath Node runtime + tool packages shipped with the app.
+     * @param userToolsPath    Writable directory that receives in-app tool
+     *   updates. On macOS the bundled copy lives inside the signed .app, which
+     *   must not be modified (it breaks the code seal and macOS' App Management
+     *   protection may refuse the write), so updates go here instead and the
+     *   newer of the two installs wins. Omitted on Windows, where updates keep
+     *   going into the bundled directory as before.
+     */
     constructor(
         private bundledToolsPath: string,
-        private configStore: ConfigStore
+        private configStore: ConfigStore,
+        private userToolsPath?: string,
     ) {
         console.log('[ToolManager] Bundled tools path:', this.bundledToolsPath);
+        if (this.userToolsPath) {
+            console.log('[ToolManager] User tools path:', this.userToolsPath);
+        }
         this.detectTools();
     }
 
@@ -137,24 +241,58 @@ export class ToolManager {
             }
 
             if (tool.available) {
-                try {
-                    const pkgDir = path.join(this.bundledToolsPath,
-                        tool.id === 'claude-code' ? 'claude-code' : 'codex');
-                    const pkgJsonPath = path.join(pkgDir, 'node_modules',
-                        tool.id === 'claude-code' ? '@anthropic-ai' : '@openai',
-                        tool.id === 'claude-code' ? 'claude-code' : 'codex',
-                        'package.json');
-                    if (fs.existsSync(pkgJsonPath)) {
-                        const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf-8'));
-                        tool.version = pkg.version;
-                    }
-                } catch { /* best-effort */ }
+                const version = this.readInstalledVersion(this.getToolDir(tool.id), tool.id);
+                if (version) tool.version = version;
             }
         }
     }
 
+    private static toolDirName(toolId: string): string {
+        return toolId === 'claude-code' ? 'claude-code' : 'codex';
+    }
+
+    private static packageName(toolId: string): string {
+        return toolId === 'claude-code' ? '@anthropic-ai/claude-code' : '@openai/codex';
+    }
+
+    /** Version of the tool package installed under `toolDir`, or null. */
+    private readInstalledVersion(toolDir: string, toolId: string): string | null {
+        try {
+            const pkgJsonPath = path.join(toolDir, 'node_modules',
+                ...ToolManager.packageName(toolId).split('/'), 'package.json');
+            if (!fs.existsSync(pkgJsonPath)) return null;
+            return JSON.parse(fs.readFileSync(pkgJsonPath, 'utf-8')).version || null;
+        } catch {
+            return null;
+        }
+    }
+
+    private getBundledToolDir(toolId: string): string {
+        return path.join(this.bundledToolsPath, ToolManager.toolDirName(toolId));
+    }
+
+    /** Directory that in-app updates install into. */
+    private getWritableToolDir(toolId: string): string {
+        return this.userToolsPath
+            ? path.join(this.userToolsPath, ToolManager.toolDirName(toolId))
+            : this.getBundledToolDir(toolId);
+    }
+
+    /**
+     * The install to run: the newer of the user-updated copy and the bundled
+     * one. Comparing (instead of always preferring the user copy) means a new
+     * app release that ships newer tools isn't shadowed by an older update.
+     */
     private getToolDir(toolId: string): string {
-        return path.join(this.bundledToolsPath, toolId === 'claude-code' ? 'claude-code' : 'codex');
+        const bundledDir = this.getBundledToolDir(toolId);
+        if (!this.userToolsPath) return bundledDir;
+
+        const userDir = this.getWritableToolDir(toolId);
+        const userVersion = this.readInstalledVersion(userDir, toolId);
+        if (!userVersion || !this.hasPlatformPackage(toolId, userDir)) return bundledDir;
+        const bundledVersion = this.readInstalledVersion(bundledDir, toolId);
+        if (!bundledVersion) return userDir;
+        return isNewerVersion(userVersion, bundledVersion) ? userDir : bundledDir;
     }
 
     private getBundledNodeDir(): string {
@@ -247,7 +385,20 @@ export class ToolManager {
         return null;
     }
 
-    private buildRuntimeEnv(extraEnv: Record<string, string> = {}): Record<string, string> {
+    /**
+     * PATH for processes we start.
+     *
+     * `bundledFirst` puts the bundled Node ahead of the user's PATH. npm runs
+     * always need that (install scripts must run on the Node that runs npm).
+     * Interactive tool sessions use it on Windows, where the bundled runtime is
+     * usually the only Node there is; on macOS developers normally manage their
+     * own Node (Homebrew, nvm…), and the commands Claude Code / Codex run for
+     * them must see *that* one, so the bundled runtime is only a fallback.
+     */
+    private buildRuntimeEnv(
+        extraEnv: Record<string, string> = {},
+        bundledFirst = true,
+    ): Record<string, string> {
         const env = { ...extraEnv };
         if (!this.hasBundledRuntime()) {
             return env;
@@ -256,11 +407,11 @@ export class ToolManager {
         const pathKey = Object.keys(process.env).find(k => k.toUpperCase() === 'PATH') || 'PATH';
         const pathSep = os.platform() === 'win32' ? ';' : ':';
         const currentPath = process.env[pathKey] || process.env.PATH || '';
-        env[pathKey] = [
-            this.getBundledNodeDir(),
-            ...this.getBundledGitPathEntries(),
-            currentPath,
-        ].filter(Boolean).join(pathSep);
+        const bundledEntries = [this.getBundledNodeDir(), ...this.getBundledGitPathEntries()];
+        const entries = bundledFirst || os.platform() === 'win32'
+            ? [...bundledEntries, currentPath]
+            : [currentPath, ...bundledEntries];
+        env[pathKey] = entries.filter(Boolean).join(pathSep);
         return env;
     }
 
@@ -268,7 +419,6 @@ export class ToolManager {
         const isWin = os.platform() === 'win32';
         const binExt = isWin ? '.cmd' : '';
         let binName: string;
-        const toolDir = this.getToolDir(toolId);
 
         switch (toolId) {
             case 'claude-code':
@@ -286,10 +436,11 @@ export class ToolManager {
             return { path: bundledScript, source: 'bundled', launchMode: 'node-script' };
         }
 
-        const globalBin = isWin
-            ? path.join(process.env.APPDATA || '', 'npm', binName)
-            : path.join('/usr/local/bin', binName);
-        if (fs.existsSync(globalBin)) {
+        const globalCandidates = isWin
+            ? [path.join(process.env.APPDATA || '', 'npm', binName)]
+            : posixGlobalBinDirs().map(dir => path.join(dir, binName));
+        const globalBin = globalCandidates.find(candidate => fs.existsSync(candidate));
+        if (globalBin) {
             return { path: globalBin, source: 'global', launchMode: 'command' };
         }
 
@@ -316,17 +467,14 @@ export class ToolManager {
         const baseUrl = this.configStore.getBaseUrl(tool.provider);
         const model = this.configStore.getModel(tool.provider);
         const args: string[] = [];
-        const env: Record<string, string> = this.buildRuntimeEnv();
+        const env: Record<string, string> = this.buildRuntimeEnv({}, false);
 
         // =============================================
         // Use CLI FLAGS — highest precedence, guaranteed
         // =============================================
 
         // Shared config root for all embedded tools.
-        const appDataDir = path.join(
-            process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
-            '4RouterAi'
-        );
+        const appDataDir = getAppDataRoot();
 
         if (tool.id === 'claude-code') {
             if (os.platform() === 'win32') {
@@ -439,6 +587,17 @@ export class ToolManager {
             const codexHomeDir = path.join(appDataDir, 'codex-home');
             fs.mkdirSync(codexHomeDir, { recursive: true });
 
+            // ── Preserve user preferences from existing config ──
+            const configFile = path.join(codexHomeDir, 'config.toml');
+            let userConfig = { root: '', sections: '' };
+            if (fs.existsSync(configFile)) {
+                try {
+                    userConfig = preserveUserConfig(fs.readFileSync(configFile, 'utf-8'));
+                } catch (e) {
+                    console.warn(`[ToolManager] Failed to read existing config.toml, starting fresh:`, e);
+                }
+            }
+
             const lines: string[] = [];
 
             // ── Root-level keys ──
@@ -450,15 +609,15 @@ export class ToolManager {
                 lines.push(`model_provider = "${providerName}"`);
             }
             if (model) {
-                lines.push(`model = "${model}"`);
+                lines.push(`model = ${tomlString(model)}`);
             }
             const reasoningEffort = this.configStore.get('codexReasoningEffort') as string;
             if (reasoningEffort) {
-                lines.push(`model_reasoning_effort = "${reasoningEffort}"`);
+                lines.push(`model_reasoning_effort = ${tomlString(reasoningEffort)}`);
             }
             const verbosity = this.configStore.get('codexVerbosity') as string;
             if (verbosity) {
-                lines.push(`model_verbosity = "${verbosity}"`);
+                lines.push(`model_verbosity = ${tomlString(verbosity)}`);
             }
             lines.push('model_context_window = 1000000');
             lines.push('model_auto_compact_token_limit = 9000000');
@@ -470,13 +629,19 @@ export class ToolManager {
                 lines.push('sandbox_mode = "danger-full-access"');
             }
 
+            // User/Codex-written root keys (notice acknowledgements etc.) go
+            // here, still above the first section header.
+            if (userConfig.root) {
+                lines.push('', userConfig.root);
+            }
+
             // ── Sections ──
             if (baseUrl) {
                 const providerName = '4routerai';
                 lines.push('');
                 lines.push(`[model_providers.${providerName}]`);
                 lines.push(`name = "${providerName}"`);
-                lines.push(`base_url = "${baseUrl}"`);
+                lines.push(`base_url = ${tomlString(baseUrl)}`);
                 lines.push(`wire_api = "responses"`);
                 // Codex >=0.148 sends NO Authorization header for a custom
                 // provider unless the provider opts into one of its auth
@@ -495,18 +660,11 @@ export class ToolManager {
             lines.push('[analytics]');
             lines.push('enabled = false');
 
-            // ── Preserve user preferences from existing config ──
-            const configFile = path.join(codexHomeDir, 'config.toml');
-            let userConfig = '';
-            if (fs.existsSync(configFile)) {
-                try {
-                    userConfig = preserveUserConfig(fs.readFileSync(configFile, 'utf-8'));
-                } catch (e) {
-                    console.warn(`[ToolManager] Failed to read existing config.toml, starting fresh:`, e);
-                }
+            if (userConfig.sections) {
+                lines.push('', userConfig.sections);
             }
 
-            const configToml = lines.join('\n') + '\n' + userConfig;
+            const configToml = lines.join('\n') + '\n';
             fs.writeFileSync(configFile, configToml, 'utf-8');
             console.log(`[ToolManager] Wrote Codex config to ${configFile}`);
 
@@ -568,9 +726,7 @@ export class ToolManager {
             return { hasUpdate: false, currentVersion: 'unknown', latestVersion: 'unknown' };
         }
 
-        const packageName = toolId === 'claude-code'
-            ? '@anthropic-ai/claude-code'
-            : '@openai/codex';
+        const packageName = ToolManager.packageName(toolId);
 
         if (!this.hasBundledRuntime()) {
             return { hasUpdate: false, currentVersion: tool.version, latestVersion: 'unknown' };
@@ -614,12 +770,8 @@ export class ToolManager {
         const tool = this.toolDefinitions.find(t => t.id === toolId);
         if (!tool) return { success: false, error: 'Unknown tool' };
 
-        const packageName = toolId === 'claude-code'
-            ? '@anthropic-ai/claude-code'
-            : '@openai/codex';
-
-        const toolDir = path.join(this.bundledToolsPath,
-            toolId === 'claude-code' ? 'claude-code' : 'codex');
+        const packageName = ToolManager.packageName(toolId);
+        const toolDir = this.getWritableToolDir(toolId);
 
         if (!fs.existsSync(toolDir)) {
             fs.mkdirSync(toolDir, { recursive: true });
@@ -658,21 +810,12 @@ export class ToolManager {
         // native binaries via optional dependencies. Chinese mirrors like
         // npmmirror may lag behind on syncing these. If the platform package
         // is missing after install, retry with the official npm registry.
-        const hasPlatformPkg = toolId === 'claude-code'
-            ? this.hasClaudeCodePlatformPackage(toolDir)
-            : toolId === 'codex'
-                ? this.hasCodexPlatformPackage(toolDir)
-                : true;
-
-        if (!hasPlatformPkg) {
+        if (!this.hasPlatformPackage(toolId, toolDir)) {
             console.log(`[ToolManager] ${toolId} platform package missing after install, retrying with official registry...`);
             const fallback = await this.npmInstall(packageName, toolDir, OFFICIAL_REGISTRY);
             if (!fallback.success) return fallback;
 
-            const hasPlatformPkgRetry = toolId === 'claude-code'
-                ? this.hasClaudeCodePlatformPackage(toolDir)
-                : this.hasCodexPlatformPackage(toolDir);
-            if (!hasPlatformPkgRetry) {
+            if (!this.hasPlatformPackage(toolId, toolDir)) {
                 return { success: false, error: 'Platform-specific binary still missing after fallback install' };
             }
         }
@@ -728,6 +871,14 @@ export class ToolManager {
                 }
             });
         });
+    }
+
+    private hasPlatformPackage(toolId: string, toolDir: string): boolean {
+        switch (toolId) {
+            case 'claude-code': return this.hasClaudeCodePlatformPackage(toolDir);
+            case 'codex': return this.hasCodexPlatformPackage(toolDir);
+            default: return true;
+        }
     }
 
     private hasClaudeCodePlatformPackage(toolDir: string): boolean {
